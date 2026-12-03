@@ -685,12 +685,11 @@ class PiperWrenchInsertSim:
                 )
                 e_p = self.cmd_p_b - p_bt
                 e_r = quat_rotvec(quat_mul(self.cmd_q_bt, quat_inv(q_bt)))
-                task_kd, self._latched_joint_kd = resolve_cartesian_damping(
+                can_kd, self._latched_joint_kd = resolve_cartesian_damping(
                     q_meas, self.cartesian_kp,
                     tip_offset_m=offset_gripper, gravity_model=self.gravity_model,
                 )
-                wrench_b = self.cartesian_kp * np.concatenate([e_p, e_r]) - task_kd * (j_b @ dq_meas)
-                tau_cart = j_b.T @ wrench_b
+                tau_cart = j_b.T @ (self.cartesian_kp * np.concatenate([e_p, e_r])) - can_kd @ dq_meas
                 if np.any(self.cartesian_kp > 0.0):
                     kp_foc = np.asarray(CARTESIAN_CARRIER_LSB_MULT, dtype=np.float64) * np.asarray(MIT_KP_LSB, dtype=np.float64)
                     dq_fold = np.clip(tau_cart / kp_foc, -0.8, 0.8)

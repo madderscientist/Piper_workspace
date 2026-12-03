@@ -78,3 +78,33 @@ def test_joint_mit_tilt_divergence_vs_cartesian_tip_impedance_convergence():
         assert rep_cart['final_tilt_deg'] < 2.5
         assert rep_cart['max_depth_mm'] >= 14.5
         assert rep_cart['max_force_n'] < 15.0
+
+    # Verify complementary modal damping suppresses heavy-axis (axial Z) overshoot under 10 ms CAN delay
+    sim_step = PiperWrenchInsertSim(
+        scene_cfg=SimSceneConfig(tip_offset_m=(0.0, 0.0, 0.220)),
+        impedance_mode='cartesian_tip',
+        inner_control_hz=200,
+        can_delay_substeps=10,
+        gravity_compensation_mode='analytic',
+        arm_gravity_mode='matched',
+    )
+    sim_step.model.geom_contype[:] = 0
+    sim_step.model.geom_conaffinity[:] = 0
+    sim_step.set_sdk_joints(sim_step.q_inserted)
+    sim_step.data.qvel[:] = 0.0
+    mujoco.mj_forward(sim_step.model, sim_step.data)
+    p0, q0 = sim_step.true_tip_pose_in_base()
+    sim_step._fb_delay_buf.clear()
+    for _ in range(sim_step.can_delay_substeps + 1):
+        sim_step._fb_delay_buf.append((sim_step.sdk_joints().copy(), np.zeros(6)))
+    step_z = 0.005
+    sim_step.cmd_p_b = p0 + np.array([0.0, 0.0, step_z])
+    sim_step.cmd_q_bt = q0.copy()
+    z_prog = []
+    for sub in range(800):
+        sim_step.data.ctrl[:6] = sim_step.compute_joint_torques(update_inner_loop=(sub % 5 == 0))
+        mujoco.mj_step(sim_step.model, sim_step.data)
+        pc, _ = sim_step.true_tip_pose_in_base()
+        z_prog.append((pc[2] - p0[2]) / step_z)
+    assert max(z_prog) - 1.0 < 0.15
+    assert abs(z_prog[-1] - 1.0) < 0.03

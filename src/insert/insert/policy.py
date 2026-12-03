@@ -57,8 +57,9 @@ PAXINI_SENSOR_OFFSET_M: tuple[float, float, float] = (0.0, 0.0, 0.0195)
 # Decoupled tip-space Cartesian stiffness executed at 200 Hz in piper_x_driver (damping auto-derived from live tool_offset & inertia)
 CARTESIAN_TIP_KP: tuple[float, ...] = (650.0, 650.0, 650.0, 4.8, 4.8, 4.8)
 CARTESIAN_CARRIER_LSB_MULT: tuple[int, ...] = (2, 2, 2, 6, 6, 6)
-CARTESIAN_TASK_ZETA = 0.28
-CARTESIAN_MAX_TASK_RATE = 55.0
+CARTESIAN_TARGET_MODAL_ZETA = 0.75
+CARTESIAN_DELAY_COMP_S = 0.008
+CARTESIAN_MAX_CAN_RATE = 55.0
 CARTESIAN_MODAL_ZETA = 0.44
 
 _Q_T_FROM_GRIPPER = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
@@ -267,10 +268,10 @@ def resolve_cartesian_damping(
     end_effector: str = 'gripper_with_wrench',
     gravity_model: ArmGravityModel | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Derive CAN-safe operational-space task_kd and 20 kHz motor joint_kd from live q, tool_offset, inertia, and kp."""
+    """Derive 200 Hz complementary modal damping matrix (6x6) and 20 kHz motor joint_kd (6,) from live q, tool_offset, inertia, and kp."""
     kp_arr = np.asarray(cartesian_kp, dtype=np.float64).reshape(6)
     if np.max(kp_arr) <= 0.0:
-        return np.zeros(6, dtype=np.float64), np.zeros(6, dtype=np.float64)
+        return np.zeros((6, 6), dtype=np.float64), np.zeros(6, dtype=np.float64)
     offset_link6 = _gripper_offset_to_link6(normalize_tip_offset(tip_offset_m, tip_length_m))
     j_b = (
         geometric_jacobian(position, tool_offset_m=offset_link6, frame='base_link')
@@ -285,27 +286,30 @@ def resolve_cartesian_damping(
         ),
         1e-6,
     )
-    inv_lam = np.sum((j_b ** 2) / inertias[None, :], axis=1)
-    m_iso = 3.0 / max(float(np.sum(inv_lam[:3])), 1e-6)
-    i_iso = 3.0 / max(float(np.sum(inv_lam[3:])), 1e-6)
-    lam_iso = np.array([m_iso, m_iso, m_iso, i_iso, i_iso, i_iso], dtype=np.float64)
-    lam_axis = 1.0 / np.maximum(inv_lam, 1e-6)
-    task_kd = np.minimum(2.0 * CARTESIAN_TASK_ZETA * np.sqrt(lam_iso * kp_arr), CARTESIAN_MAX_TASK_RATE * lam_axis)
+    sqrt_m = np.sqrt(inertias)
+    inv_sqrt_m = 1.0 / sqrt_m
 
     reg = 1e-4
-    k_q = j_b.T @ (kp_arr[:, None] * j_b) + reg * _EYE6
-    c_diag = np.diag(np.linalg.inv(k_q))
+    k_q = j_b.T @ (kp_arr[:, None] * j_b)
+    c_diag = np.diag(np.linalg.inv(k_q + reg * _EYE6))
     k_schur = np.where(c_diag > 1e-9, np.maximum(0.0, (1.0 / c_diag) - reg), 0.0)
     kd_schur = np.asarray(max_critical_kd(k_schur, eff, gravity_model), dtype=np.float64)
-    inv_sqrt_m = 1.0 / np.sqrt(inertias)
+
     eigvals, eigvecs = np.linalg.eigh((inv_sqrt_m[:, None] * k_q) * inv_sqrt_m[None, :])
-    sqrt_a_diag = np.sum((eigvecs ** 2) * np.sqrt(np.maximum(eigvals, 0.0))[None, :], axis=1)
+    omega = np.sqrt(np.maximum(eigvals, 0.0))
+    sqrt_a_diag = np.sum((eigvecs ** 2) * omega[None, :], axis=1)
     kd_modal = 2.0 * CARTESIAN_MODAL_ZETA * inertias * sqrt_a_diag
     joint_kd = np.clip(
         np.maximum(2.0 * np.asarray(MIT_KD_LSB, dtype=np.float64), np.maximum(kd_schur, kd_modal)),
         0.0, 100.0,
     )
-    return task_kd, joint_kd
+
+    r_foc = np.sum((eigvecs ** 2) * (joint_kd / inertias)[:, None], axis=0)
+    r_target = 2.0 * CARTESIAN_TARGET_MODAL_ZETA * omega + CARTESIAN_DELAY_COMP_S * (omega ** 2)
+    r_can = np.clip(r_target - r_foc, 0.0, CARTESIAN_MAX_CAN_RATE)
+    scaled_v = sqrt_m[:, None] * eigvecs
+    can_kd = (scaled_v * r_can[None, :]) @ scaled_v.T
+    return can_kd, joint_kd
 
 
 def forward_tip_pose(

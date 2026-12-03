@@ -570,8 +570,9 @@ MitTarget Controller::compute_cartesian_mit(
   }
 
   constexpr double kReg = 1e-4;
-  constexpr double kTaskZeta = 0.28;
-  constexpr double kMaxTaskRate = 55.0;
+  constexpr double kTargetModalZeta = 0.75;
+  constexpr double kDelayCompS = 0.008;
+  constexpr double kMaxCanRate = 55.0;
   constexpr double kModalZeta = 0.44;
   static constexpr std::array<long, 6> kCarrierLsbMult = {{2, 2, 2, 6, 6, 6}};
 
@@ -584,42 +585,20 @@ MitTarget Controller::compute_cartesian_mit(
     ? gravity_model->inertias(q_meas, eff_name, eff_mass, eff_com)
     : joint_inertias(q_meas, eff_name, eff_mass, eff_com);
 
-  Eigen::Matrix<double, 6, 1> inv_m;
+  Eigen::Matrix<double, 6, 1> m_vec;
+  Eigen::Matrix<double, 6, 1> sqrt_m;
   Eigen::Matrix<double, 6, 1> inv_sqrt_m;
   for (int i = 0; i < 6; ++i) {
     const double m_i = std::max(inertias[i], 1e-6);
-    inv_m(i) = 1.0 / m_i;
-    inv_sqrt_m(i) = 1.0 / std::sqrt(m_i);
+    m_vec(i) = m_i;
+    sqrt_m(i) = std::sqrt(m_i);
+    inv_sqrt_m(i) = 1.0 / sqrt_m(i);
   }
 
-  // SO(3)-invariant harmonic-mean operational-space inertia (m_iso = 3 / tr(J_v M^-1 J_v^T))
-  const Eigen::Matrix<double, 6, 1> inv_lam = j_mat.cwiseProduct(j_mat) * inv_m;
-  const double m_iso = 3.0 / std::max(inv_lam.head<3>().sum(), 1e-6);
-  const double i_iso = 3.0 / std::max(inv_lam.tail<3>().sum(), 1e-6);
-  const Eigen::Matrix<double, 6, 1> twist =
-    j_mat * Eigen::Map<const Eigen::Matrix<double, 6, 1>>(dq.data());
-
-  Eigen::Matrix<double, 6, 1> wrench_b;
-  for (int a = 0; a < 6; ++a) {
-    const double err_a = (a < 3) ? (cart.position[a] - p_curr[a]) : e_r(a - 3);
-    const double lam_iso = (a < 3) ? m_iso : i_iso;
-    const double lam_axis = 1.0 / std::max(inv_lam(a), 1e-6);
-    const double kd_task_a = std::min(
-      2.0 * kTaskZeta * std::sqrt(lam_iso * cart.kp[a]),
-      kMaxTaskRate * lam_axis);
-    wrench_b(a) = cart.kp[a] * err_a - kd_task_a * twist(a);
-  }
-
-  const Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_b;
-  Vec6 tau_cart{};
-  for (int i = 0; i < 6; ++i) {
-    const double t_max = 8.0 * JOINT_TORQUE_B[i] * JOINT_TORQUE_C[i];
-    tau_cart[i] = std::clamp(tau_raw(i), -t_max, t_max);
-  }
-
-  Eigen::Matrix<double, 6, 6> k_q = j_mat.transpose() * kp_vec.asDiagonal() * j_mat;
-  k_q.diagonal().array() += kReg;
-  const Eigen::LLT<Eigen::Matrix<double, 6, 6>> llt(k_q);
+  const Eigen::Matrix<double, 6, 6> k_q = j_mat.transpose() * kp_vec.asDiagonal() * j_mat;
+  Eigen::Matrix<double, 6, 6> k_q_reg = k_q;
+  k_q_reg.diagonal().array() += kReg;
+  const Eigen::LLT<Eigen::Matrix<double, 6, 6>> llt(k_q_reg);
   Vec6 k_schur{};
   if (llt.info() == Eigen::Success) {
     const Eigen::Matrix<double, 6, 6> c_q = llt.solve(Eigen::Matrix<double, 6, 6>::Identity());
@@ -634,13 +613,17 @@ MitTarget Controller::compute_cartesian_mit(
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig(
     inv_sqrt_m.asDiagonal() * k_q * inv_sqrt_m.asDiagonal());
   Vec6 kd_modal{};
+  Eigen::Matrix<double, 6, 1> omega = Eigen::Matrix<double, 6, 1>::Zero();
   if (eig.info() == Eigen::Success) {
     const auto & vals = eig.eigenvalues();
     const auto & vecs = eig.eigenvectors();
+    for (int m = 0; m < 6; ++m) {
+      omega(m) = std::sqrt(std::max(vals(m), 0.0));
+    }
     for (int i = 0; i < 6; ++i) {
       double sqrt_a_ii = 0.0;
       for (int m = 0; m < 6; ++m) {
-        sqrt_a_ii += vecs(i, m) * vecs(i, m) * std::sqrt(std::max(vals(m), 0.0));
+        sqrt_a_ii += vecs(i, m) * vecs(i, m) * omega(m);
       }
       kd_modal[i] = 2.0 * kModalZeta * inertias[i] * sqrt_a_ii;
     }
@@ -649,6 +632,38 @@ MitTarget Controller::compute_cartesian_mit(
   for (int i = 0; i < 6; ++i) {
     out.kd[i] = std::clamp(
       std::max({2.0 * MIT_KD_LSB[i], kd_schur[i], kd_modal[i]}), 0.0, 100.0);
+  }
+
+  // Complementary 200 Hz modal damping: fill only the shortfall below the delay-compensated
+  // target modal decay rate not already supplied by 20 kHz motor hardware kd.
+  Eigen::Matrix<double, 6, 1> tau_damp = Eigen::Matrix<double, 6, 1>::Zero();
+  if (eig.info() == Eigen::Success) {
+    const auto & vecs = eig.eigenvectors();
+    Eigen::Matrix<double, 6, 1> r_can;
+    for (int m = 0; m < 6; ++m) {
+      double r_foc = 0.0;
+      for (int i = 0; i < 6; ++i) {
+        r_foc += vecs(i, m) * vecs(i, m) * (out.kd[i] / m_vec(i));
+      }
+      const double r_target = 2.0 * kTargetModalZeta * omega(m) + kDelayCompS * omega(m) * omega(m);
+      r_can(m) = std::clamp(r_target - r_foc, 0.0, kMaxCanRate);
+    }
+    const Eigen::Map<const Eigen::Matrix<double, 6, 1>> dq_vec(dq.data());
+    const Eigen::Matrix<double, 6, 1> modal_vel = vecs.transpose() * sqrt_m.cwiseProduct(dq_vec);
+    tau_damp = sqrt_m.cwiseProduct(vecs * r_can.cwiseProduct(modal_vel));
+  }
+
+  Eigen::Matrix<double, 6, 1> wrench_spring;
+  for (int a = 0; a < 6; ++a) {
+    const double err_a = (a < 3) ? (cart.position[a] - p_curr[a]) : e_r(a - 3);
+    wrench_spring(a) = cart.kp[a] * err_a;
+  }
+
+  const Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_spring - tau_damp;
+  Vec6 tau_cart{};
+  for (int i = 0; i < 6; ++i) {
+    const double t_max = 8.0 * JOINT_TORQUE_B[i] * JOINT_TORQUE_C[i];
+    tau_cart[i] = std::clamp(tau_raw(i), -t_max, t_max);
     // Fold Cartesian spring torque into an exact quantized positive kp carrier so the
     // motor ESC 20 kHz position & velocity loops remain active with zero quantization drift.
     const double kp_foc = static_cast<double>(kCarrierLsbMult[i]) * MIT_KP_LSB[i];

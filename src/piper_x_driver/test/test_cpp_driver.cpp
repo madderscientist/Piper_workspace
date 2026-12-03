@@ -44,6 +44,7 @@ public:
   Feedback snapshot() override {
     Feedback fb;
     fb.position = pos_;
+    fb.velocity = vel_;
     fb.status = status_;
     fb.enabled = enabled_;
     fb.age.fill(0.0);
@@ -138,6 +139,7 @@ public:
 
   std::string ch_;
   std::array<double, 7> pos_{};
+  Vec6 vel_{};
   Vec6 pose_{{0.2, 0.0, 0.2, 0.0, 0.0, 0.0}};
   std::array<bool, 7> enabled_{{false, false, false, false, false, false, false}};
   ArmStatusFields status_{};
@@ -512,6 +514,20 @@ TEST(PiperXDriverCppTest, ControllerAdaptiveStiffnessStictionGripperAndWrenchLaw
       arm.mit_out_->kp[j] * (arm.mit_out_->position[j] - q_now[j]) + arm.mit_out_->torque[j];
     EXPECT_NEAR(realized_joint_tau, expected_imp + ctrl.gravity[j] + ctrl.friction[j], 1e-6);
   }
+  // Complementary modal CAN damping opposes velocity passively (dq^T * tau_damp > 0)
+  arm.vel_ = {{0.2, -0.3, 0.25, 0.1, -0.15, 0.4}};
+  ctrl.watchdog(false);
+  double damp_power = 0.0;
+  for (size_t j = 0; j < 6; ++j) {
+    const double expected_imp =
+      jac_b[0][j] * expected_fb[0] + jac_b[1][j] * expected_fb[1] + jac_b[2][j] * expected_fb[2];
+    const double realized_joint_tau =
+      arm.mit_out_->kp[j] * (arm.mit_out_->position[j] - q_now[j]) + arm.mit_out_->torque[j];
+    const double tau_damp_j = (expected_imp + ctrl.gravity[j] + ctrl.friction[j]) - realized_joint_tau;
+    damp_power += arm.vel_[j] * tau_damp_j;
+  }
+  EXPECT_GT(damp_power, 0.05);
+  arm.vel_ = Vec6{};
   cart_cmd.tool_offset = {{0.0, 0.0, 0.110}};
   ctrl.cartesian_mit(cart_cmd);
   ctrl.watchdog(false);
