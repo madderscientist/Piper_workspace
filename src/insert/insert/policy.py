@@ -27,11 +27,6 @@ ACTION_ROTATION_SCALE_RAD = math.radians(0.5)
 JOINT_LOWER = np.array([-2.6179938779914944, 0.0, -2.9670597283903604, -1.5533430342749532, -1.5533430342749532, -2.9670597283903604], dtype=np.float64)
 JOINT_UPPER = np.array([2.6179938779914944, 3.141592653589793, 0.0, 1.5533430342749532, 1.5533430342749532, 2.9670597283903604], dtype=np.float64)
 
-MAX_TIP_LEAD_XY_M = 0.012
-MAX_TIP_LEAD_Z_M = 0.012
-MAX_TIP_LEAD_RAD = math.radians(4.0)
-MAX_GOAL_TILT_RAD = math.radians(5.0)
-MAX_JOINT_STEP_RAD = 0.04
 SERVO_LAG_TAU_S = 0.06
 
 TRAIN_WRENCH_DT_S = 0.001
@@ -567,7 +562,6 @@ class PolicyStepResult:
     q_target_bt: np.ndarray
     q_cmd: tuple[float, ...]
     latency_ms: float
-    task_fraction: float = 1.0
     compute_ms: float = 0.0
     v_cmd: tuple[float, ...] = (0.0,) * 6
 
@@ -579,20 +573,10 @@ class InsertAnythingPolicy:
         *,
         translation_limit_m: float = ACTION_TRANSLATION_SCALE_M,
         rotation_limit_rad: float = ACTION_ROTATION_SCALE_RAD,
-        max_tip_lead_xy_m: float = MAX_TIP_LEAD_XY_M,
-        max_tip_lead_z_m: float = MAX_TIP_LEAD_Z_M,
-        max_tip_lead_rad: float = MAX_TIP_LEAD_RAD,
-        max_goal_tilt_rad: float = MAX_GOAL_TILT_RAD,
-        max_joint_step_rad: float = MAX_JOINT_STEP_RAD,
     ) -> None:
         self.onnx_path = (Path(onnx_path) if onnx_path is not None else default_onnx_path()).resolve(strict=True)
         self.translation_limit_m = float(translation_limit_m)
         self.rotation_limit_rad = float(rotation_limit_rad)
-        self.max_tip_lead_xy_m = float(max_tip_lead_xy_m)
-        self.max_tip_lead_z_m = float(max_tip_lead_z_m)
-        self.max_tip_lead_rad = float(max_tip_lead_rad)
-        self.max_goal_tilt_rad = float(max_goal_tilt_rad)
-        self.max_joint_step_rad = float(max_joint_step_rad)
 
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
@@ -652,58 +636,23 @@ class InsertAnythingPolicy:
         base_p_h = p_ht.copy() if (not accumulate_target or self.cmd_p_h is None) else self.cmd_p_h.copy()
         base_q_ht = q_ht.copy() if (not accumulate_target or self.cmd_q_ht is None) else self.cmd_q_ht.copy()
 
-        p_cand_h, q_cand_ht = action_target(
+        p_target_h, q_target_ht = action_target(
             base_p_h, base_q_ht, actions,
             translation_limit_m=self.translation_limit_m,
             rotation_limit_rad=self.rotation_limit_rad,
         )
-
-        if accumulate_target:
-            lead_p = p_cand_h - p_ht
-            xy_norm = float(np.linalg.norm(lead_p[:2]))
-            if self.max_tip_lead_xy_m > 0.0 and xy_norm > self.max_tip_lead_xy_m:
-                lead_p[:2] *= self.max_tip_lead_xy_m / xy_norm
-            if self.max_tip_lead_z_m > 0.0:
-                lead_p[2] = float(np.clip(lead_p[2], -self.max_tip_lead_z_m, self.max_tip_lead_z_m))
-            p_cand_h = p_ht + lead_p
-
-            lead_r = quat_rotvec(quat_mul(q_cand_ht, quat_inv(q_ht)))
-            r_norm = float(np.linalg.norm(lead_r))
-            if self.max_tip_lead_rad > 0.0 and r_norm > self.max_tip_lead_rad:
-                lead_r *= self.max_tip_lead_rad / r_norm
-            q_cand_ht = canonical_quat(quat_mul(rotvec_quat(lead_r), q_ht))
-
-            goal_q_can = canonical_quat(goal_quat_h)
-            tilt_r = quat_rotvec(quat_mul(q_cand_ht, quat_inv(goal_q_can)))
-            tilt_norm = float(np.linalg.norm(tilt_r))
-            if self.max_goal_tilt_rad > 0.0 and tilt_norm > self.max_goal_tilt_rad:
-                q_cand_ht = canonical_quat(quat_mul(rotvec_quat(tilt_r * (self.max_goal_tilt_rad / tilt_norm)), goal_q_can))
 
         q_seed = (
             tuple(float(v) for v in q_meas[:6])
             if (not accumulate_target or self.cmd_joints is None)
             else self.cmd_joints
         )
-        p_target_b, q_target_bt = hole_target_to_base(p_cand_h, q_cand_ht, goal.p_bh, goal.q_bh)
-        task_fraction = 1.0
-        if not solve_ik:
-            p_target_h, q_target_ht = p_cand_h, q_cand_ht
-            q_cmd = tuple(float(v) for v in q_meas[:6])
-        else:
-            q_sol = solve_tip_ik(q_seed, p_target_b, q_target_bt, tip_offset_m=offset_gripper, gravity_model=gravity_model)
-            if accumulate_target and self.max_joint_step_rad > 0.0:
-                max_dq = float(np.max(np.abs(np.asarray(q_sol) - np.asarray(q_seed))))
-                if max_dq > self.max_joint_step_rad:
-                    task_fraction = float(self.max_joint_step_rad / max_dq)
-                    p_target_h = base_p_h + task_fraction * (p_cand_h - base_p_h)
-                    dr_step = quat_rotvec(quat_mul(q_cand_ht, quat_inv(base_q_ht))) * task_fraction
-                    q_target_ht = canonical_quat(quat_mul(rotvec_quat(dr_step), base_q_ht))
-                    p_target_b, q_target_bt = hole_target_to_base(p_target_h, q_target_ht, goal.p_bh, goal.q_bh)
-                    q_cmd = solve_tip_ik(q_seed, p_target_b, q_target_bt, tip_offset_m=offset_gripper, gravity_model=gravity_model)
-                else:
-                    p_target_h, q_target_ht, q_cmd = p_cand_h, q_cand_ht, q_sol
-            else:
-                p_target_h, q_target_ht, q_cmd = p_cand_h, q_cand_ht, q_sol
+        p_target_b, q_target_bt = hole_target_to_base(p_target_h, q_target_ht, goal.p_bh, goal.q_bh)
+        q_cmd = (
+            tuple(float(v) for v in q_meas[:6])
+            if not solve_ik
+            else solve_tip_ik(q_seed, p_target_b, q_target_bt, tip_offset_m=offset_gripper, gravity_model=gravity_model)
+        )
 
         self.cmd_p_h = p_target_h.copy()
         self.cmd_q_ht = q_target_ht.copy()
@@ -724,7 +673,6 @@ class InsertAnythingPolicy:
             q_target_bt=q_target_bt,
             q_cmd=q_cmd,
             latency_ms=latency_ms,
-            task_fraction=task_fraction,
             compute_ms=(time.perf_counter_ns() - start) / 1e6,
         )
 
@@ -1019,7 +967,6 @@ class RuleBasedInsertPolicy:
             q_target_bt=q_target_bt,
             q_cmd=q_cmd,
             latency_ms=compute_ms,
-            task_fraction=1.0,
             compute_ms=compute_ms,
             v_cmd=tuple(float(v) for v in self.cmd_vel),
         )

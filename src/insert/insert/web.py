@@ -944,7 +944,6 @@ class InsertDashboardNode(Node):
                 'q_cmd_deg': [math.degrees(float(v)) for v in sr.q_cmd],
                 'latency_ms': float(sr.latency_ms),
                 'compute_ms': float(sr.compute_ms),
-                'task_fraction': float(sr.task_fraction),
             }
             elapsed_s = (
                 float(now - self.policy_started_at)
