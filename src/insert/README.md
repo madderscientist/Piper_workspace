@@ -20,7 +20,7 @@ ros2 run insert web --port 8092
 ros2 launch insert insert.launch.py port:=8092
 ```
 
-默认使用 Paxini 力传感器，需要同时启动对应臂的 `paxini_driver`。页面切换到关节估计力时，通过该臂的 `set_wrench_estimation` 服务开启估计；切回 Paxini 时关闭。也可用 `--wrench-source estimated` 或 launch 参数 `wrench_source:=estimated` 选择估计力。
+默认使用 Paxini 力传感器，需要同时启动对应臂的 `paxini_driver`（默认发布 `frame_id = link6`，亦兼容 `base_link` 与 `wrench_sensor`）。点击力清零或启动策略时，若 `paxini_driver` 的 `/<ns>/tare` 服务在线，优先下沉调用其单姿态负载重力估计与清零（同时清空本地偏置避免双重清零，使 `insert` 策略与 `piper_x_driver` 200 Hz 导纳共享同一随姿态动态扣重力的零点），并提供 `/api/wrench/clear_tare` 清除负载清零；`paxini_driver` 离线时自动回退本地滤波清零。页面切换到关节估计力时，通过该臂的 `set_wrench_estimation` 服务开启估计；切回 Paxini 时关闭。也可用 `--wrench-source estimated` 或 launch 参数 `wrench_source:=estimated` 选择估计力。
 
 策略推理与逆解在状态锁之外执行，关节和力反馈可以继续接收。独立 50 Hz 定时器发送最近完成的目标，避免慢逆解导致 MIT 输入断流；停止策略后，迟到的计算结果不会继续发送。页面耗时包含推理与逆解，未选中的关节估计数据不进行作用点求解。
 
@@ -60,12 +60,12 @@ ros2 launch insert agent.launch.py port:=8093
 基于 `piper_description_with_wrench.urdf`（含臂侧法兰、PX6D-75A 传感器、夹爪侧法兰、双指夹爪与夹持插头碰撞体）搭建的 1 kHz 物理仿真环境。`mujoco` 已列入根目录 `requirements.txt`，直接在工作空间 `.venv` 中运行；`--viser` 另需 `viser`、`trimesh`，`--snapshot` 另需 `Pillow`：
 
 ```bash
-# 运行多组执行对照实验（关节 MIT PD vs 200 Hz 尖端笛卡尔阻抗、单点清零 vs 姿态解析重力补偿、规则策略）
+# 运行多组执行对照实验（关节 MIT PD vs 200 Hz 尖端笛卡尔阻抗 vs 200 Hz 合并外环导纳、单点清零 vs 姿态解析重力补偿、规则策略）
 ros2 run insert sim --compare
 
-# 启动交互式 Viser 3D 网页可视化（默认 http://127.0.0.1:8095）
-ros2 run insert sim --viser --impedance cartesian_tip
+# 启动交互式 Viser 3D 网页可视化（默认 http://127.0.0.1:8095，可选 --admittance 开启 200 Hz 外环导纳）
+ros2 run insert sim --viser --impedance cartesian_tip --admittance
 
 # 单回合运行并保存渲染快照
-ros2 run insert sim --shape hexagon --impedance cartesian_tip --snapshot /tmp/piper_sim.png
+ros2 run insert sim --shape hexagon --impedance cartesian_tip --admittance --snapshot /tmp/piper_sim.png
 ```

@@ -27,7 +27,7 @@ from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.utilities import remove_ros_args
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 
 from .policy import (
     CARTESIAN_TIP_KP,
@@ -198,6 +198,8 @@ class InsertDashboardNode(Node):
         self.enable_client = self.create_client(Enable, f'{ns}/enable_srv', callback_group=self._feedback_callbacks)
         self.mode_client = self.create_client(SetMode, f'{ns}/set_mode', callback_group=self._feedback_callbacks)
         self.estimation_client = self.create_client(SetBool, f'{ns}/set_wrench_estimation', callback_group=self._feedback_callbacks)
+        self.paxini_tare_client = self.create_client(Trigger, f'{ns}/tare', callback_group=self._sensor_callbacks)
+        self.paxini_clear_tare_client = self.create_client(Trigger, f'{ns}/clear_tare', callback_group=self._sensor_callbacks)
         self._estimation_future = None
         self._estimation_requested = None
 
@@ -300,10 +302,28 @@ class InsertDashboardNode(Node):
         f, t = msg.wrench.force, msg.wrench.torque
         raw = (float(f.x), float(f.y), float(f.z), float(t.x), float(t.y), float(t.z))
         if all(math.isfinite(v) for v in raw):
-            # paxini_driver publishes in link6/sensor frame (+x=-gripper_x, +y=-gripper_y, +z=+gripper_z)
+            frame_id = (msg.header.frame_id or '').strip().lower()
+            if frame_id == 'base_link':
+                with self.lock:
+                    q_pos = self.joint_positions
+                if q_pos is None:
+                    return
+                if self.gravity_model is not None:
+                    r_bl6 = self.gravity_model.forward_kinematics(q_pos)[:3, :3]
+                else:
+                    from piper_x_driver.gravity import link6_rotation_in_base
+                    r_bl6 = link6_rotation_in_base(q_pos)
+                f_l6 = r_bl6.T @ np.array(raw[:3], dtype=np.float64)
+                m_l6 = r_bl6.T @ np.array(raw[3:6], dtype=np.float64)
+                raw = (float(f_l6[0]), float(f_l6[1]), float(f_l6[2]), float(m_l6[0]), float(m_l6[1]), float(m_l6[2]))
+            # paxini_driver publishes in link6/sensor frame (+x=-gripper_x, +y=-gripper_y, +z=+gripper_z).
+            # When frame_id is 'link6' or 'base_link', moments are already at the link6 flange origin.
             gripper_wrench = (-raw[0], -raw[1], raw[2], -raw[3], -raw[4], raw[5])
             ros_stamp = self._ros_timestamp(msg)
             with self._wrench_lock:
+                self.paxini_wrench_filter.sensor_offset_m = (
+                    (0.0, 0.0, 0.0) if frame_id in ('link6', 'base_link') else PAXINI_SENSOR_OFFSET_M
+                )
                 sample_dt = self._interval_dt(now, ros_stamp, self._paxini_last_stamp)
                 self._paxini_last_stamp = (now, ros_stamp)
                 self.paxini_wrench_filter.update(
@@ -691,23 +711,70 @@ class InsertDashboardNode(Node):
         self._log('INFO', self.status_message)
         return {'ok': True, 'message': self.status_message}
 
+    @staticmethod
+    def _call_paxini_trigger(client: Any, timeout: float = 0.5) -> tuple[bool, str]:
+        if not client.service_is_ready() and not client.wait_for_service(timeout_sec=0.05):
+            return False, ''
+        future = client.call_async(Trigger.Request())
+        deadline = time.monotonic() + timeout
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not future.done():
+            return False, 'paxini_driver 服务超时'
+        resp = future.result()
+        return (bool(resp.success), str(resp.message)) if resp is not None else (False, '')
+
     def tare_wrench(self) -> dict[str, Any]:
+        with self.lock:
+            source = self.wrench_source
+        drv_ok, drv_msg = (
+            self._call_paxini_trigger(self.paxini_tare_client)
+            if source == 'paxini'
+            else (False, '')
+        )
         with self.lock, self._wrench_lock:
-            bias = self.wrench_filter.tare()
+            if drv_ok and self.wrench_source == 'paxini':
+                self.paxini_wrench_filter.clear_tare()
+                self.paxini_wrench_filter.reset()
+                bias = np.zeros(6, dtype=np.float64)
+                backend = 'paxini_driver'
+                self.status_message = f'已由 paxini_driver 完成夹取物重力估计与清零：{drv_msg}'
+            else:
+                bias = self.wrench_filter.tare()
+                backend = 'local_filter'
+                src_label = '力传感器 (paxini_driver)' if self.wrench_source == 'paxini' else '估计力 (MIT)'
+                self.status_message = (
+                    f'已完成{src_label}当前位置重力消除/清零：bias = [{bias[0]:.2f}, {bias[1]:.2f}, {bias[2]:.2f}] N, '
+                    f'[{bias[3]:.3f}, {bias[4]:.3f}, {bias[5]:.3f}] N·m'
+                )
             tip_w = self.wrench_filter.tip_wrench(tip_offset_m=self.tip_offset_m)
-            src_label = '力传感器 (paxini_driver)' if self.wrench_source == 'paxini' else '估计力 (MIT)'
-            self.status_message = (
-                f'已完成{src_label}当前位置重力消除/清零：bias = [{bias[0]:.2f}, {bias[1]:.2f}, {bias[2]:.2f}] N, '
-                f'[{bias[3]:.3f}, {bias[4]:.3f}, {bias[5]:.3f}] N·m'
-            )
         self._log('INFO', self.status_message)
         return {
             'ok': True,
             'wrench_source': self.wrench_source,
+            'tare_backend': backend,
             'bias': [float(v) for v in bias],
             'tip_wrench': [float(v) for v in tip_w],
             'message': self.status_message,
         }
+
+    def clear_tare_wrench(self) -> dict[str, Any]:
+        with self.lock:
+            source = self.wrench_source
+        drv_ok, drv_msg = (
+            self._call_paxini_trigger(self.paxini_clear_tare_client)
+            if source == 'paxini'
+            else (False, '')
+        )
+        with self.lock, self._wrench_lock:
+            self.wrench_filter.clear_tare()
+            if drv_ok:
+                self.paxini_wrench_filter.reset()
+                self.status_message = f'已清除 paxini_driver 负载清零：{drv_msg}'
+            else:
+                self.status_message = '已清除本地力零偏'
+        self._log('INFO', self.status_message)
+        return {'ok': True, 'wrench_source': self.wrench_source, 'message': self.status_message}
 
     def start_policy(self, controller: str = 'onnx') -> dict[str, Any]:
         ctrl_kind = 'rule' if str(controller or 'onnx').strip().lower() in ('rule', 'rule_based', 'direct') else 'onnx'
@@ -730,6 +797,21 @@ class InsertDashboardNode(Node):
                 self.status_message = msg
                 self._log('ERROR', msg)
                 raise RuntimeError(msg)
+            source = self.wrench_source
+
+        # 若使用 paxini 力传感器且底层 tare 服务在线，优先下沉到 paxini_driver 做随姿态动态负载重力清零
+        drv_tare_ok, _ = (
+            self._call_paxini_trigger(self.paxini_tare_client)
+            if source == 'paxini'
+            else (False, '')
+        )
+
+        with self.lock:
+            if self.goal is None or self.joint_positions is None:
+                raise RuntimeError('启动策略期间状态已失效，请重试')
+            p_bt, q_bt = forward_tip_pose(
+                self.joint_positions, tip_offset_m=self.tip_offset_m, gravity_model=self.gravity_model,
+            )
             self.policy.reset()
             self.rule_policy.reset()
             self.active_controller = ctrl_kind
@@ -737,9 +819,15 @@ class InsertDashboardNode(Node):
             self.last_cmd_velocity = (0.0,) * 6
             self.last_cart_target = (p_bt.copy(), q_bt.copy()) if ctrl_kind == 'onnx' else None
             self._publish_active_policy_command()
-            # Temporary gravity elimination at the current pose so the wrench reading starts at 0.
             with self._wrench_lock:
-                bias = self.wrench_filter.tare()
+                if drv_tare_ok and self.wrench_source == 'paxini':
+                    self.paxini_wrench_filter.clear_tare()
+                    self.paxini_wrench_filter.reset()
+                    bias = np.zeros(6, dtype=np.float64)
+                    tare_backend = 'paxini_driver'
+                else:
+                    bias = self.wrench_filter.tare()
+                    tare_backend = 'local_filter'
             self.last_step_result = None
             self.policy_started_at = time.monotonic()
             self._last_policy_tick_at = None
@@ -763,6 +851,7 @@ class InsertDashboardNode(Node):
             'mode': self.mode,
             'controller': self.active_controller,
             'wrench_source': self.wrench_source,
+            'tare_backend': tare_backend,
             'bias': [float(v) for v in bias],
             'message': self.status_message,
         }
@@ -924,6 +1013,7 @@ class InsertDashboardNode(Node):
                     'paxini_sensor_hz': self.paxini_status.get('rx_hz') if pax_status_fresh else None,
                     'paxini_acquisition_mode': self.paxini_status.get('acquisition_mode') if pax_status_fresh else None,
                     'paxini_connected': bool(self.paxini_status.get('connected')) if pax_status_fresh else pax_fresh,
+                    'paxini_payload_mass_kg': self.paxini_status.get('payload_mass_kg') if pax_status_fresh else None,
                     'sensor_s': [float(v) for v in wrench_s],
                     'tip_t': [float(v) for v in wrench_t],
                     'bias_s': [float(v) for v in self.wrench_filter.bias_s],
@@ -964,6 +1054,7 @@ class InsertDashboardNode(Node):
                     'gripper_enabled': bool(self.arm_status.gripper_enabled) if self.arm_status else False,
                     'driver_mode': str(self.control_state.get('mode', 'unknown')),
                     'mit_ready': bool(self.control_state.get('mit_ready', False)),
+                    'admittance_enabled': bool(self.control_state.get('admittance_enabled', False)),
                     'joints_rad': list(self.joint_positions) if self.joint_positions else None,
                     'joints_deg': [math.degrees(v) for v in self.joint_positions] if self.joint_positions else None,
                     'velocities_rad_s': list(self.joint_velocities),
@@ -1088,6 +1179,8 @@ class _InsertDashboardHandler(BaseHTTPRequestHandler):
                 res = self.node.clear_goal()
             elif path == '/api/wrench/tare':
                 res = self.node.tare_wrench()
+            elif path == '/api/wrench/clear_tare':
+                res = self.node.clear_tare_wrench()
             elif path == '/api/wrench/source':
                 res = self.node.update_parameters({'wrench_source': body.get('source', body.get('wrench_source'))})
             elif path == '/api/policy/start':

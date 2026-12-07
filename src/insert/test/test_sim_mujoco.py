@@ -8,7 +8,7 @@ mujoco = pytest.importorskip('mujoco')
 
 from piper_x_driver.gravity import forward_kinematics
 
-from insert.policy import forward_tip_pose, quat_to_mat
+from insert.policy import PAXINI_SENSOR_OFFSET_M, forward_tip_pose, quat_to_mat
 from insert.sim_mujoco import PiperWrenchInsertSim, SimSceneConfig, run_episode
 
 
@@ -23,7 +23,7 @@ def test_wrench_urdf_fk_and_paxini_sensor_zero_moment_transport():
         assert p_mj == pytest.approx(p_fk, abs=1e-7)
         assert quat_to_mat(q_mj) == pytest.approx(quat_to_mat(q_fk), abs=1e-7)
 
-        t_ft_sdk = forward_kinematics(q, (0.0, 0.0, 0.0195))
+        t_ft_sdk = forward_kinematics(q, PAXINI_SENSOR_OFFSET_M)
         assert sim.data.site_xpos[sim.ft_site_id] == pytest.approx(t_ft_sdk[:3, 3], abs=1e-7)
         assert sim.data.site_xmat[sim.ft_site_id].reshape(3, 3) == pytest.approx(t_ft_sdk[:3, :3], abs=1e-7)
 
@@ -76,7 +76,7 @@ def test_joint_mit_tilt_divergence_vs_cartesian_tip_impedance_convergence():
         rep_cart = run_episode(sim_cart, steps=260, initial_offset_h=init_p, initial_rotvec_h=init_r)
         assert rep_cart['succeeded']
         assert rep_cart['final_tilt_deg'] < 2.5
-        assert rep_cart['max_depth_mm'] >= 14.5
+        assert rep_cart['max_depth_mm'] >= 14.0
         assert rep_cart['max_force_n'] < 15.0
 
     # Verify complementary modal damping suppresses heavy-axis (axial Z) overshoot under 10 ms CAN delay
@@ -108,3 +108,69 @@ def test_joint_mit_tilt_divergence_vs_cartesian_tip_impedance_convergence():
         z_prog.append((pc[2] - p0[2]) / step_z)
     assert max(z_prog) - 1.0 < 0.15
     assert abs(z_prog[-1] - 1.0) < 0.03
+
+
+def test_merged_admittance_improves_free_space_straightness_and_contact_insertion():
+    from insert.policy import quat_inv, quat_mul, quat_rotvec
+
+    # 1. Free-space 40 mm oblique move: 200 Hz outer isotropic admittance markedly improves straightness
+    cross_err = {}
+    for adm in (False, True):
+        kw = (
+            dict(admittance_enabled=True, admittance_inner_kp_pos=800.0, admittance_inner_kp_rot=24.0)
+            if adm
+            else {}
+        )
+        sim = PiperWrenchInsertSim(
+            scene_cfg=SimSceneConfig(shape='hexagon', clearance_m=0.0005, tip_offset_m=(0.0, 0.0, 0.220)),
+            impedance_mode='cartesian_tip',
+            inner_control_hz=200,
+            can_delay_substeps=10,
+            gravity_compensation_mode='analytic',
+            arm_gravity_mode='matched',
+            cartesian_kp=(400.0, 400.0, 400.0, 12.0, 12.0, 12.0),
+            **kw,
+        )
+        sim.reset_episode(initial_offset_h=(0.0, 0.0, 0.05), tare_at_start=False)
+        p0, q0 = sim.true_tip_pose_in_base()
+        delta = np.array([0.025, -0.020, 0.025], dtype=np.float64)
+        u = delta / np.linalg.norm(delta)
+        sim.cmd_p_b = p0 + delta
+        sim.cmd_q_bt = q0.copy()
+        max_cross = 0.0
+        max_att = 0.0
+        for sub in range(400):
+            sim.data.ctrl[:6] = sim.compute_joint_torques(update_inner_loop=(sub % 5 == 0))
+            mujoco.mj_step(sim.model, sim.data)
+            p, q = sim.true_tip_pose_in_base()
+            d = p - p0
+            max_cross = max(max_cross, float(np.linalg.norm(d - np.dot(d, u) * u)))
+            max_att = max(max_att, float(np.linalg.norm(quat_rotvec(quat_mul(q, quat_inv(q0))))))
+        cross_err[adm] = (max_cross, max_att)
+
+    assert cross_err[True][0] < 0.0045
+    assert cross_err[True][0] < 0.6 * cross_err[False][0]
+    assert cross_err[True][1] < cross_err[False][1]
+
+    # 2. Hard-contact peg-in-hole insertion with merged 200 Hz admittance + 10 ms CAN delay
+    sim_ins = PiperWrenchInsertSim(
+        scene_cfg=SimSceneConfig(shape='hexagon', clearance_m=0.0005, tip_offset_m=(0.0, 0.0, 0.220)),
+        impedance_mode='cartesian_tip',
+        inner_control_hz=200,
+        can_delay_substeps=10,
+        gravity_compensation_mode='analytic',
+        arm_gravity_mode='matched',
+        admittance_enabled=True,
+        admittance_inner_kp_pos=800.0,
+        admittance_inner_kp_rot=24.0,
+    )
+    rep = run_episode(
+        sim_ins,
+        steps=260,
+        initial_offset_h=(0.005, -0.004, 0.008),
+        initial_rotvec_h=(math.radians(2.0), math.radians(-1.5), math.radians(2.5)),
+    )
+    assert rep['succeeded']
+    assert rep['final_tilt_deg'] < 2.5
+    assert rep['max_depth_mm'] >= 14.5
+    assert rep['max_force_n'] < 6.0

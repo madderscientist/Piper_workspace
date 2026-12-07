@@ -326,8 +326,8 @@ def build_piper_wrench_mjcf(
                 ET.SubElement(child_body, 'joint', **j_attrs)
 
             if child_link == 'wrench_sensor':
-                # PX6D-75A measurement reference site inside wrench_sensor body.
-                # wrench_sensor origin is at link6 z = +7.5 mm; sensor center is +12.0 mm further (+19.5 mm total).
+                # PX6D-75A Load Reference Plane site inside wrench_sensor body (official manual §3.1).
+                # wrench_sensor origin is at link6 z = +7.5 mm; tool-side loading surface is +24.0 mm further (+31.5 mm total).
                 ET.SubElement(
                     child_body, 'site', name='paxini_ft_site',
                     pos=f'0 0 {PAXINI_SENSOR_OFFSET_M[2] - 0.0075:.8g}',
@@ -480,6 +480,15 @@ class PiperWrenchInsertSim:
         cartesian_kp: Sequence[float] = CARTESIAN_TIP_KP,
         inner_control_hz: int = 200,
         can_delay_substeps: int = 0,
+        admittance_enabled: bool = False,
+        admittance_mass_kg: float = 2.0,
+        admittance_inertia_kgm2: float = 0.06,
+        admittance_damping_ratio: float = 0.95,
+        admittance_inner_kp_pos: float = 800.0,
+        admittance_inner_kp_rot: float = 24.0,
+        admittance_wrench_lpf_hz: float = 25.0,
+        admittance_force_deadzone_n: float = 0.35,
+        admittance_torque_deadzone_nm: float = 0.02,
     ) -> None:
         self.fleet = FleetConfig(Path(config_file) if config_file else default_config_path())
         self.arm_cfg: ArmConfig = self.fleet.arm(arm_id)
@@ -497,6 +506,21 @@ class PiperWrenchInsertSim:
         self.cartesian_kp = np.asarray(cartesian_kp, dtype=np.float64).reshape(6)
         self.inner_control_hz = max(50, int(inner_control_hz))
         self.can_delay_substeps = max(0, int(can_delay_substeps))
+        self.admittance_enabled = bool(admittance_enabled)
+        self.admittance_mass_kg = float(admittance_mass_kg)
+        self.admittance_inertia_kgm2 = float(admittance_inertia_kgm2)
+        self.admittance_damping_ratio = float(admittance_damping_ratio)
+        self.admittance_inner_kp_pos = float(admittance_inner_kp_pos)
+        self.admittance_inner_kp_rot = float(admittance_inner_kp_rot)
+        self.admittance_wrench_lpf_hz = float(admittance_wrench_lpf_hz)
+        self.admittance_force_deadzone_n = float(admittance_force_deadzone_n)
+        self.admittance_torque_deadzone_nm = float(admittance_torque_deadzone_nm)
+        self._adm_p_ref: np.ndarray | None = None
+        self._adm_q_ref: np.ndarray | None = None
+        self._adm_v_ref = np.zeros(3, dtype=np.float64)
+        self._adm_w_ref = np.zeros(3, dtype=np.float64)
+        self._adm_f_filt: np.ndarray | None = None
+        self._adm_tau_filt: np.ndarray | None = None
         self.base_kp = np.asarray(kp_override if kp_override is not None else self.arm_cfg.kp, dtype=np.float64)
         self.base_kd = np.asarray(kd_override if kd_override is not None else self.arm_cfg.kd, dtype=np.float64)
         self.s_a = float(self.arm_cfg.s_a if s_a_override is None else s_a_override)
@@ -649,6 +673,121 @@ class PiperWrenchInsertSim:
         )
         self.paxini_filter.update(gripper_wrench, dt=self.scene_cfg.physics_dt, already_at_tip=False)
 
+    def reset_admittance(self) -> None:
+        self._adm_p_ref = None
+        self._adm_q_ref = None
+        self._adm_v_ref = np.zeros(3, dtype=np.float64)
+        self._adm_w_ref = np.zeros(3, dtype=np.float64)
+        self._adm_f_filt = None
+        self._adm_tau_filt = None
+
+    @staticmethod
+    def _norm_deadzone(vec: np.ndarray, dz: float) -> np.ndarray:
+        if dz <= 0.0:
+            return vec
+        n = float(np.linalg.norm(vec))
+        return np.zeros(3, dtype=np.float64) if n <= dz else vec * ((n - dz) / n)
+
+    def _step_admittance(
+        self,
+        p_curr: np.ndarray,
+        q_curr: np.ndarray,
+        q_meas: np.ndarray,
+        offset_link6: tuple[float, float, float],
+        dt: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Mirror piper_x_driver::CartesianAdmittance::step at inner_control_hz."""
+        assert self.cmd_p_b is not None and self.cmd_q_bt is not None
+        if self._adm_p_ref is None or self._adm_q_ref is None:
+            self._adm_p_ref = p_curr.copy()
+            self._adm_q_ref = canonical_quat(q_curr)
+            self._adm_v_ref[:] = 0.0
+            self._adm_w_ref[:] = 0.0
+
+        # Transform compensated sensor wrench (at paxini_ft_site) to tip offset in base_link
+        comp_s = self.compensated_paxini_wrench_sensor_frame()
+        r_rel_l6 = np.array([
+            offset_link6[0] - PAXINI_SENSOR_OFFSET_M[0],
+            offset_link6[1] - PAXINI_SENSOR_OFFSET_M[1],
+            offset_link6[2] - PAXINI_SENSOR_OFFSET_M[2],
+        ], dtype=np.float64)
+        f_l6 = comp_s[:3]
+        m_tip_l6 = comp_s[3:6] - np.cross(r_rel_l6, f_l6)
+        if self.gravity_model is not None:
+            r_bl6 = self.gravity_model.forward_kinematics(q_meas)[:3, :3]
+        else:
+            from piper_x_driver.gravity import link6_rotation_in_base
+            r_bl6 = link6_rotation_in_base(q_meas)
+        f_raw = r_bl6 @ f_l6
+        tau_raw = r_bl6 @ m_tip_l6
+
+        if self._adm_f_filt is None or self._adm_tau_filt is None:
+            self._adm_f_filt = f_raw.copy()
+            self._adm_tau_filt = tau_raw.copy()
+        elif self.admittance_wrench_lpf_hz > 0.0:
+            alpha = 1.0 - math.exp(-2.0 * math.pi * self.admittance_wrench_lpf_hz * dt)
+            self._adm_f_filt = self._adm_f_filt + alpha * (f_raw - self._adm_f_filt)
+            self._adm_tau_filt = self._adm_tau_filt + alpha * (tau_raw - self._adm_tau_filt)
+        else:
+            self._adm_f_filt = f_raw.copy()
+            self._adm_tau_filt = tau_raw.copy()
+
+        f_ext = self._norm_deadzone(self._adm_f_filt, self.admittance_force_deadzone_n)
+        tau_ext = self._norm_deadzone(self._adm_tau_filt, self.admittance_torque_deadzone_nm)
+
+        f_spring = np.maximum(self.cartesian_kp[:3], 0.0) * (self.cmd_p_b - self._adm_p_ref)
+        e_r_ref = quat_rotvec(quat_mul(self.cmd_q_bt, quat_inv(self._adm_q_ref)))
+        tau_spring = np.maximum(self.cartesian_kp[3:], 0.0) * e_r_ref
+
+        m_d = max(self.admittance_mass_kg, 0.2)
+        i_d = max(self.admittance_inertia_kgm2, 0.005)
+        zeta = max(self.admittance_damping_ratio, 0.1)
+        d_v = max(20.0, 2.0 * zeta * math.sqrt(m_d * float(np.mean(np.maximum(self.cartesian_kp[:3], 0.0)))))
+        d_w = max(1.0, 2.0 * zeta * math.sqrt(i_d * float(np.mean(np.maximum(self.cartesian_kp[3:], 0.0)))))
+
+        self._adm_v_ref = (self._adm_v_ref + (dt / m_d) * (f_spring + f_ext)) / (1.0 + (d_v / m_d) * dt)
+        self._adm_w_ref = (self._adm_w_ref + (dt / i_d) * (tau_spring + tau_ext)) / (1.0 + (d_w / i_d) * dt)
+
+        speed = float(np.linalg.norm(self._adm_v_ref))
+        if speed > 0.5:
+            self._adm_v_ref *= 0.5 / speed
+        omega = float(np.linalg.norm(self._adm_w_ref))
+        if omega > 2.0:
+            self._adm_w_ref *= 2.0 / omega
+            omega = 2.0
+
+        self._adm_p_ref = self._adm_p_ref + self._adm_v_ref * dt
+        dtheta = omega * dt
+        if dtheta > 1e-12:
+            axis = self._adm_w_ref / omega
+            dq = np.array([math.cos(0.5 * dtheta), *(axis * math.sin(0.5 * dtheta))], dtype=np.float64)
+            self._adm_q_ref = canonical_quat(quat_mul(dq, self._adm_q_ref))
+
+        lag = self._adm_p_ref - p_curr
+        lag_n = float(np.linalg.norm(lag))
+        if lag_n > 0.05:
+            dir_p = lag / lag_n
+            self._adm_p_ref = p_curr + dir_p * 0.05
+            v_out = float(np.dot(self._adm_v_ref, dir_p))
+            if v_out > 0.0:
+                self._adm_v_ref = self._adm_v_ref - v_out * dir_p
+
+        rot_lag = quat_rotvec(quat_mul(self._adm_q_ref, quat_inv(q_curr)))
+        rot_n = float(np.linalg.norm(rot_lag))
+        if rot_n > 0.35:
+            dir_r = rot_lag / rot_n
+            dq_cap = np.array([math.cos(0.5 * 0.35), *(dir_r * math.sin(0.5 * 0.35))], dtype=np.float64)
+            self._adm_q_ref = canonical_quat(quat_mul(dq_cap, q_curr))
+            w_out = float(np.dot(self._adm_w_ref, dir_r))
+            if w_out > 0.0:
+                self._adm_w_ref = self._adm_w_ref - w_out * dir_r
+
+        inner_kp = np.array([
+            *(max(self.admittance_inner_kp_pos, float(self.cartesian_kp[i])) for i in range(3)),
+            *(max(self.admittance_inner_kp_rot, float(self.cartesian_kp[3 + i])) for i in range(3)),
+        ], dtype=np.float64)
+        return self._adm_p_ref, self._adm_q_ref, inner_kp
+
     def compute_joint_torques(self, *, update_inner_loop: bool = True) -> np.ndarray:
         """Compute 6-joint actuator torques via either joint-space MIT PD or Cartesian tip impedance."""
         q_true = self.sdk_joints()
@@ -678,19 +817,25 @@ class PiperWrenchInsertSim:
                 p_bt, q_bt = forward_tip_pose(
                     q_meas, tip_offset_m=offset_gripper, gravity_model=self.gravity_model,
                 )
+                if self.admittance_enabled:
+                    p_des, q_des, eff_kp = self._step_admittance(
+                        p_bt, q_bt, q_meas, offset_link6, 1.0 / float(self.inner_control_hz),
+                    )
+                else:
+                    p_des, q_des, eff_kp = self.cmd_p_b, self.cmd_q_bt, self.cartesian_kp
                 j_b = (
                     geometric_jacobian(q_meas, tool_offset_m=offset_link6, frame='base_link')
                     if self.gravity_model is None
                     else self.gravity_model.jacobian(q_meas, tool_offset_m=offset_link6, frame='base_link')
                 )
-                e_p = self.cmd_p_b - p_bt
-                e_r = quat_rotvec(quat_mul(self.cmd_q_bt, quat_inv(q_bt)))
+                e_p = p_des - p_bt
+                e_r = quat_rotvec(quat_mul(q_des, quat_inv(q_bt)))
                 can_kd, self._latched_joint_kd = resolve_cartesian_damping(
-                    q_meas, self.cartesian_kp,
+                    q_meas, eff_kp,
                     tip_offset_m=offset_gripper, gravity_model=self.gravity_model,
                 )
-                tau_cart = j_b.T @ (self.cartesian_kp * np.concatenate([e_p, e_r])) - can_kd @ dq_meas
-                if np.any(self.cartesian_kp > 0.0):
+                tau_cart = j_b.T @ (eff_kp * np.concatenate([e_p, e_r])) - can_kd @ dq_meas
+                if np.any(eff_kp > 0.0):
                     kp_foc = np.asarray(CARTESIAN_CARRIER_LSB_MULT, dtype=np.float64) * np.asarray(MIT_KP_LSB, dtype=np.float64)
                     dq_fold = np.clip(tau_cart / kp_foc, -0.8, 0.8)
                 else:
@@ -769,6 +914,7 @@ class PiperWrenchInsertSim:
         self.policy.reset()
         self.rule_policy.reset()
         self.paxini_filter.clear_tare()
+        self.reset_admittance()
         self.estimated_filter.clear_tare()
 
         inner_div = max(1, round(1.0 / (self.scene_cfg.physics_dt * self.inner_control_hz)))
@@ -990,6 +1136,7 @@ def _serve_viser(sim: PiperWrenchInsertSim, args: argparse.Namespace) -> None:
     with server.gui.add_folder('Simulation Control'):
         ctrl_dd = server.gui.add_dropdown('Controller', ('onnx', 'rule'), initial_value=args.controller)
         imp_dd = server.gui.add_dropdown('Low-Level Impedance', ('joint_mit', 'cartesian_tip'), initial_value=args.impedance)
+        adm_cb = server.gui.add_checkbox('Admittance (200Hz)', initial_value=bool(args.admittance))
         goal_dd = server.gui.add_dropdown('Goal Mode', ('deployed_bottom', 'training_entrance'), initial_value=args.goal_mode)
         grav_dd = server.gui.add_dropdown('Sensor Gravity Comp', ('analytic', 'tare_only'), initial_value=args.gravity_comp)
         rot_slider = server.gui.add_slider('Rotation Scale Factor', min=0.0, max=1.0, step=0.05, initial_value=args.rotation_scale)
@@ -1008,6 +1155,7 @@ def _serve_viser(sim: PiperWrenchInsertSim, args: argparse.Namespace) -> None:
         while True:
             if need_reset:
                 sim.impedance_mode = str(imp_dd.value)
+                sim.admittance_enabled = bool(adm_cb.value)
                 sim.gravity_compensation_mode = str(grav_dd.value)
                 sim.reset_episode(
                     initial_offset_h=args.initial_offset,
@@ -1018,6 +1166,7 @@ def _serve_viser(sim: PiperWrenchInsertSim, args: argparse.Namespace) -> None:
             if not pause_cb.value:
                 t0 = time.monotonic()
                 sim.impedance_mode = str(imp_dd.value)
+                sim.admittance_enabled = bool(adm_cb.value)
                 sim.gravity_compensation_mode = str(grav_dd.value)
                 info = sim.step_policy(
                     controller=str(ctrl_dd.value),
@@ -1047,6 +1196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--target-depth', type=float, default=0.015)
     parser.add_argument('--controller', choices=('onnx', 'rule'), default='onnx')
     parser.add_argument('--impedance', choices=('cartesian_tip', 'joint_mit'), default='cartesian_tip')
+    parser.add_argument('--admittance', action='store_true', help='Enable 200 Hz outer-loop admittance in cartesian_tip mode')
     parser.add_argument('--inner-hz', type=int, default=200)
     parser.add_argument('--goal-mode', choices=('deployed_bottom', 'training_entrance'), default='deployed_bottom')
     parser.add_argument('--gravity-comp', choices=('analytic', 'tare_only'), default='analytic')
@@ -1073,6 +1223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         arm_gravity_mode=args.arm_gravity,
         impedance_mode=args.impedance,
         inner_control_hz=args.inner_hz,
+        admittance_enabled=args.admittance,
     )
 
     if args.viser:
@@ -1081,14 +1232,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.compare:
         cases = [
-            ('1_joint_mit + tare_only (无姿态重力补偿 + 关节PD)', 'onnx', 'joint_mit', 'deployed_bottom', 'tare_only'),
-            ('2_joint_mit + analytic_grav (姿态重力补偿 + 关节PD)', 'onnx', 'joint_mit', 'deployed_bottom', 'analytic'),
-            ('3_cartesian_tip_200Hz + tare_only (无姿态重力补偿 + 尖端笛卡尔阻抗)', 'onnx', 'cartesian_tip', 'deployed_bottom', 'tare_only'),
-            ('4_cartesian_tip_200Hz + analytic_grav (姿态重力补偿 + 尖端笛卡尔阻抗)', 'onnx', 'cartesian_tip', 'deployed_bottom', 'analytic'),
-            ('5_rule_based + joint_mit (规则策略 + 关节PD)', 'rule', 'joint_mit', 'deployed_bottom', 'analytic'),
+            ('1_joint_mit + tare_only (无姿态重力补偿 + 关节PD)', 'onnx', 'joint_mit', False, 'deployed_bottom', 'tare_only'),
+            ('2_joint_mit + analytic_grav (姿态重力补偿 + 关节PD)', 'onnx', 'joint_mit', False, 'deployed_bottom', 'analytic'),
+            ('3_cartesian_tip_200Hz + tare_only (无姿态重力补偿 + 尖端笛卡尔阻抗)', 'onnx', 'cartesian_tip', False, 'deployed_bottom', 'tare_only'),
+            ('4_cartesian_tip_200Hz + analytic_grav (姿态重力补偿 + 尖端笛卡尔阻抗)', 'onnx', 'cartesian_tip', False, 'deployed_bottom', 'analytic'),
+            ('5_cartesian_tip_200Hz + admittance (200Hz 合并导纳 + 尖端笛卡尔阻抗)', 'onnx', 'cartesian_tip', True, 'deployed_bottom', 'analytic'),
+            ('6_rule_based + joint_mit (规则策略 + 关节PD)', 'rule', 'joint_mit', False, 'deployed_bottom', 'analytic'),
         ]
         results = []
-        for label, ctrl, imp_mode, g_mode, grav_mode in cases:
+        for label, ctrl, imp_mode, adm_on, g_mode, grav_mode in cases:
             case_sim = PiperWrenchInsertSim(
                 scene_cfg=scene_cfg,
                 onnx_path=args.onnx or default_onnx_path(),
@@ -1097,6 +1249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arm_gravity_mode=args.arm_gravity,
                 impedance_mode=imp_mode,
                 inner_control_hz=args.inner_hz,
+                admittance_enabled=adm_on,
             )
             rep = run_episode(
                 case_sim,

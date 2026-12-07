@@ -16,7 +16,7 @@ from piper_x_driver.gravity import _fast_fk, end_effector_wrench, geometric_jaco
 from piper_x_interfaces.msg import CartesianMitCommand, GripperCommand, MitCommand
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 
 from insert.policy import (
     CARTESIAN_TIP_KP,
@@ -90,13 +90,21 @@ def test_feedback_and_stop_continue_during_policy_computation(monkeypatch):
     node.last_cmd_joints = q
     helper = rclpy.create_node('insert_receive_test_sensor')
     estimation_requests = []
+    tare_calls = []
 
     def set_estimation(request, response):
         estimation_requests.append(request.data)
         response.success = True
         return response
 
+    def on_paxini_tare(_request, response):
+        tare_calls.append(True)
+        response.success = True
+        response.message = 'payload=0.120 kg'
+        return response
+
     helper.create_service(SetBool, '/insert_receive_test/set_wrench_estimation', set_estimation)
+    helper.create_service(Trigger, '/insert_receive_test/tare', on_paxini_tare)
     publisher = helper.create_publisher(WrenchStamped, '/insert_receive_test/wrench_stamped', 10)
     joints = helper.create_publisher(JointState, '/insert_receive_test/joint_states_feedback', 10)
     entered, release = threading.Event(), threading.Event()
@@ -141,6 +149,16 @@ def test_feedback_and_stop_continue_during_policy_computation(monkeypatch):
             while (not estimation_requests or estimation_requests[-1] != wanted) and time.monotonic() < deadline:
                 time.sleep(0.005)
             assert estimation_requests[-1] == wanted
+        tare_res = node.tare_wrench()
+        assert tare_res['ok'] is True and tare_res['tare_backend'] == 'paxini_driver'
+        assert len(tare_calls) == 1
+        assert np.allclose(node.paxini_wrench_filter.bias_s, 0.0)
+        base_msg = WrenchStamped()
+        base_msg.header.frame_id = 'base_link'
+        base_msg.wrench.force.z = -3.0
+        node._on_paxini_wrench(base_msg)
+        assert node.paxini_wrench_filter.sensor_offset_m == (0.0, 0.0, 0.0)
+        assert np.linalg.norm(node.paxini_wrench_filter.filtered_s[:3]) == pytest.approx(3.0, abs=1e-6)
         node._timer.cancel()
     finally:
         node._timer.cancel()

@@ -16,7 +16,6 @@ from piper_x_driver.gravity import (
     geometric_jacobian,
     inverse_kinematics,
     joint_inertias,
-    max_critical_kd,
 )
 from piper_x_driver.protocol import MIT_KD_LSB, MIT_KP_LSB
 
@@ -46,16 +45,13 @@ def equivalent_filter_tau(
 WRENCH_FILTER_TAU_S = equivalent_filter_tau()
 DEFAULT_TIP_LENGTH_M = 0.22
 DEFAULT_TIP_OFFSET_M: tuple[float, float, float] = (0.0, 0.0, DEFAULT_TIP_LENGTH_M)
-# PX6D-75A measurement center along +Z_link6/+Z_gripper: 7.5 mm arm flange + 12.0 mm half sensor height
-PAXINI_SENSOR_OFFSET_M: tuple[float, float, float] = (0.0, 0.0, 0.0195)
+# PX6D-75A Load Reference Plane center along +Z_link6/+Z_gripper (official manual §3.1):
+# 7.5 mm arm flange + 24.0 mm full sensor height (tool-side loading surface)
+PAXINI_SENSOR_OFFSET_M: tuple[float, float, float] = (0.0, 0.0, 0.0315)
 
 # Decoupled tip-space Cartesian stiffness executed at 200 Hz in piper_x_driver (damping auto-derived from live tool_offset & inertia)
 CARTESIAN_TIP_KP: tuple[float, ...] = (650.0, 650.0, 650.0, 4.8, 4.8, 4.8)
 CARTESIAN_CARRIER_LSB_MULT: tuple[int, ...] = (2, 2, 2, 6, 6, 6)
-CARTESIAN_TARGET_MODAL_ZETA = 0.75
-CARTESIAN_DELAY_COMP_S = 0.008
-CARTESIAN_MAX_CAN_RATE = 55.0
-CARTESIAN_MODAL_ZETA = 0.44
 
 _Q_T_FROM_GRIPPER = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
 _R_LINK6_TO_T = np.diag([-1.0, 1.0, -1.0])
@@ -263,7 +259,7 @@ def resolve_cartesian_damping(
     end_effector: str = 'gripper_with_wrench',
     gravity_model: ArmGravityModel | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Derive 200 Hz complementary modal damping matrix (6x6) and 20 kHz motor joint_kd (6,) from live q, tool_offset, inertia, and kp."""
+    """Derive 200 Hz decoupled task-space damping matrix (6x6) and minimal 20 kHz motor joint_kd (6,) matching piper_x_driver."""
     kp_arr = np.asarray(cartesian_kp, dtype=np.float64).reshape(6)
     if np.max(kp_arr) <= 0.0:
         return np.zeros((6, 6), dtype=np.float64), np.zeros(6, dtype=np.float64)
@@ -281,29 +277,43 @@ def resolve_cartesian_damping(
         ),
         1e-6,
     )
-    sqrt_m = np.sqrt(inertias)
-    inv_sqrt_m = 1.0 / sqrt_m
+    inv_m = 1.0 / inertias
+    inv_sqrt_m = np.sqrt(inv_m)
 
-    reg = 1e-4
     k_q = j_b.T @ (kp_arr[:, None] * j_b)
-    c_diag = np.diag(np.linalg.inv(k_q + reg * _EYE6))
-    k_schur = np.where(c_diag > 1e-9, np.maximum(0.0, (1.0 / c_diag) - reg), 0.0)
-    kd_schur = np.asarray(max_critical_kd(k_schur, eff, gravity_model), dtype=np.float64)
-
     eigvals, eigvecs = np.linalg.eigh((inv_sqrt_m[:, None] * k_q) * inv_sqrt_m[None, :])
-    omega = np.sqrt(np.maximum(eigvals, 0.0))
-    sqrt_a_diag = np.sum((eigvecs ** 2) * omega[None, :], axis=1)
-    kd_modal = 2.0 * CARTESIAN_MODAL_ZETA * inertias * sqrt_a_diag
+    w2 = np.maximum(eigvals, 0.0)
+    omega_c = 22.0
+    r_hf = (w2 / (w2 + omega_c * omega_c)) * (2.0 * 0.70 * np.sqrt(w2) + 0.010 * w2)
+    kd_hf = inertias * ((eigvecs ** 2) @ r_hf)
     joint_kd = np.clip(
-        np.maximum(2.0 * np.asarray(MIT_KD_LSB, dtype=np.float64), np.maximum(kd_schur, kd_modal)),
+        np.maximum(2.0 * np.asarray(MIT_KD_LSB, dtype=np.float64), kd_hf),
         0.0, 100.0,
     )
 
-    r_foc = np.sum((eigvecs ** 2) * (joint_kd / inertias)[:, None], axis=0)
-    r_target = 2.0 * CARTESIAN_TARGET_MODAL_ZETA * omega + CARTESIAN_DELAY_COMP_S * (omega ** 2)
-    r_can = np.clip(r_target - r_foc, 0.0, CARTESIAN_MAX_CAN_RATE)
-    scaled_v = sqrt_m[:, None] * eigvecs
-    can_kd = (scaled_v * r_can[None, :]) @ scaled_v.T
+    j_v, j_w = j_b[:3, :], j_b[3:, :]
+    a_vv = (j_v * inv_m[None, :]) @ j_v.T
+    a_ww = (j_w * inv_m[None, :]) @ j_w.T
+    tr_a_vv, tr_a_ww = float(np.trace(a_vv)), float(np.trace(a_ww))
+    m_eff = float(np.clip(3.0 / tr_a_vv, 0.4, 8.0)) if tr_a_vv > 1e-6 else 1.5
+    i_eff = float(np.clip(3.0 / tr_a_ww, 0.005, 0.5)) if tr_a_ww > 1e-6 else 0.03
+
+    task_zeta = 0.85
+    max_can_rate = 22.0
+    d_v = 2.0 * task_zeta * np.sqrt(m_eff * np.maximum(kp_arr[:3], 0.0))
+    d_w = 2.0 * task_zeta * np.sqrt(i_eff * np.maximum(kp_arr[3:], 0.0))
+
+    # Algebraic 3x3 reduction matching piper_x_driver: exact same spectrum as 6x6 M^{-1/2} J_b^T D_b J_b M^{-1/2}.
+    def _cap_block_psd(j_blk: np.ndarray, a_bb: np.ndarray, d_vec: np.ndarray) -> np.ndarray:
+        s = np.sqrt(np.maximum(d_vec, 0.0))
+        if float(np.max(s)) <= 0.0:
+            return np.zeros((6, 6), dtype=np.float64)
+        vals, vecs = np.linalg.eigh((s[:, None] * a_bb) * s[None, :])
+        scale = np.where(vals > max_can_rate, max_can_rate / np.maximum(vals, 1e-12), 1.0)
+        d_cap = (s[:, None] * ((vecs * scale[None, :]) @ vecs.T)) * s[None, :]
+        return j_blk.T @ d_cap @ j_blk
+
+    can_kd = _cap_block_psd(j_v, a_vv, d_v) + _cap_block_psd(j_w, a_ww, d_w)
     return can_kd, joint_kd
 
 
