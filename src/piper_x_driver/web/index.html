@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PiPER-X · 末端虚拟质量与弹簧阻抗调参台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">PX</div>
+      <div>
+        <h1>PiPER-X 末端导纳与弹簧阻抗调参台</h1>
+        <p class="subtitle">200 Hz 解耦阻抗内环 + 外环虚拟质量导纳 · 50 Hz <code>command/cartesian_mit</code></p>
+      </div>
+    </div>
+    <div class="top-controls">
+      <select id="arm-select" class="arm-select" title="选择机械臂"></select>
+      <span class="pill" id="pill-mode" data-state="offline">离线</span>
+      <span class="pill" id="pill-power" data-state="unknown">使能未知</span>
+      <span class="pill" id="pill-adm" data-state="off">导纳 OFF</span>
+      <span class="pill" id="pill-wrench" data-state="off">力传感未连</span>
+      <span class="pill" id="pill-stream" data-state="off">未发送</span>
+      <button type="button" class="btn btn-outline" id="btn-enable">使能</button>
+      <button type="button" class="btn btn-danger-outline" id="btn-disable">失能</button>
+      <button type="button" class="btn btn-outline" id="btn-mode-mit">切 MIT</button>
+      <button type="button" class="btn btn-outline" id="btn-tare" title="按当前姿态估计并扣除夹持物重力">力清零 (Tare)</button>
+      <button type="button" class="btn btn-ghost" id="btn-clear-tare" title="清除运行时负载清零">清除清零</button>
+    </div>
+  </header>
+
+  <div class="notice-bar" id="notice-bar">
+    <span class="notice-dot" id="notice-dot"></span>
+    <span id="notice-text">正在连接 piper_x_driver 遥测…</span>
+  </div>
+
+  <main class="layout">
+    <!-- Left Column: Virtual Mass/Admittance & Spring Stiffness -->
+    <section class="col">
+      <!-- Card 1: Virtual Mass & Admittance -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>1. 末端虚拟质量与导纳参数</h2>
+            <p class="hint">实时修改驱动 ROS 参数（无需重启）：<code>M<sub>v</sub>·a<sub>r</sub> + D<sub>v</sub>·v<sub>r</sub> = K<sub>p</sub>(x<sub>d</sub> − x<sub>r</sub>) + F<sub>ext</sub></code></p>
+          </div>
+          <label class="switch-label">
+            <input type="checkbox" id="adm-enabled">
+            <span>启用外环导纳</span>
+          </label>
+        </div>
+
+        <div class="preset-row">
+          <span class="preset-label">手感预设（临界阻尼 ζ=1.0）：</span>
+          <button type="button" class="chip" data-adm-preset="light">轻快 (M=1.0 kg)</button>
+          <button type="button" class="chip" data-adm-preset="standard">标准 (M=2.0 kg)</button>
+          <button type="button" class="chip" data-adm-preset="heavy">沉稳 (M=5.0 kg)</button>
+        </div>
+
+        <div class="param-list">
+          <div class="slider-row">
+            <label for="adm-mass">虚拟质量 <code>mass_kg</code> (kg)</label>
+            <input type="range" id="adm-mass-range" min="0.2" max="10" step="0.1" value="2.0">
+            <input type="number" id="adm-mass" min="0.2" step="0.1" value="2.0">
+          </div>
+          <div class="slider-row">
+            <label for="adm-inertia">虚拟惯量 <code>inertia_kgm2</code> (kg·m²)</label>
+            <input type="range" id="adm-inertia-range" min="0.005" max="0.30" step="0.005" value="0.06">
+            <input type="number" id="adm-inertia" min="0.005" step="0.005" value="0.06">
+          </div>
+        </div>
+
+        <div class="derived-box" id="adm-derived-box">
+          <div class="derived-row">
+            <span>状态来源</span>
+            <strong id="drv-source">等待遥测</strong>
+          </div>
+          <div class="derived-row">
+            <span>实际阻尼 D<sub>v</sub> / D<sub>ω</sub></span>
+            <strong id="drv-damp">—</strong>
+          </div>
+          <div class="derived-row">
+            <span>外环固有频率 f<sub>out</sub> / 内环代理 f<sub>in</sub></span>
+            <strong id="drv-bw">—</strong>
+          </div>
+          <div class="derived-row">
+            <span>二阶前馈极点 f<sub>c</sub>（经验初值，平动/转动）</span>
+            <strong id="drv-ff">—</strong>
+          </div>
+          <div class="derived-warn" id="drv-warn" hidden></div>
+        </div>
+
+        <details class="advanced">
+          <summary>高级 / 底层参数（阻尼覆盖 · 内环刚度 · 速度前馈 · 滤波与保护）</summary>
+          <div class="grid-2 adv-grid">
+            <label><span>阻尼比 ζ（默认 1.0 临界）</span><input type="number" id="adm-zeta" min="0.1" step="0.05" value="1.0"></label>
+            <label><span>速度前馈截止 (Hz, 0=自动, &lt;0=关)</span><input type="number" id="adm-vel-ff" step="0.2" value="0"></label>
+            <label><span>内环平动刚度 (N/m)</span><input type="number" id="adm-inner-kp-pos" min="1" step="20" value="800"></label>
+            <label><span>内环转动刚度 (Nm/rad)</span><input type="number" id="adm-inner-kp-rot" min="0.5" step="1" value="24"></label>
+            <label><span>手动平动阻尼 D_p (0=自动)</span><input type="number" id="adm-dpos" min="0" step="1" value="0"></label>
+            <label><span>手动转动阻尼 D_r (0=自动)</span><input type="number" id="adm-drot" min="0" step="0.1" value="0"></label>
+            <label><span>零刚度平动阻尼 (N·s/m)</span><input type="number" id="adm-mindpos" min="0" step="1" value="20"></label>
+            <label><span>零刚度转动阻尼 (Nm·s/rad)</span><input type="number" id="adm-mindrot" min="0" step="0.1" value="1.0"></label>
+            <label><span>外力低通截止 (Hz)</span><input type="number" id="adm-lpf" min="0" step="1" value="25"></label>
+            <label><span>外力超时阈值 (s)</span><input type="number" id="adm-timeout" min="0" step="0.05" value="0.1"></label>
+            <label><span>平动死区 (N)</span><input type="number" id="adm-fdz" min="0" step="0.05" value="0.35"></label>
+            <label><span>转动死区 (Nm)</span><input type="number" id="adm-tdz" min="0" step="0.005" value="0.02"></label>
+            <label><span>参考线速上限 (m/s, 0=不限)</span><input type="number" id="adm-vmax" min="0" step="0.05" value="0.5"></label>
+            <label><span>参考角速上限 (rad/s, 0=不限)</span><input type="number" id="adm-wmax" min="0" step="0.1" value="2.0"></label>
+            <label><span>防滞后位置上限 (m, 0=不限)</span><input type="number" id="adm-plag" min="0" step="0.01" value="0.05"></label>
+            <label><span>防滞后姿态上限 (rad, 0=不限)</span><input type="number" id="adm-rlag" min="0" step="0.05" value="0.35"></label>
+          </div>
+        </details>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="btn-apply-adm">应用虚拟质量参数到驱动</button>
+          <button type="button" class="btn btn-ghost" id="btn-sync-adm">从驱动回读</button>
+        </div>
+      </article>
+
+      <!-- Card 2: Spring Stiffness & Tool Offset -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>2. 虚拟弹簧刚度 (kp) 与作用点</h2>
+            <p class="hint">发送给 <code>command/cartesian_mit</code>；跟踪运行中修改可实时生效</p>
+          </div>
+          <label class="switch-label">
+            <input type="checkbox" id="kp-isotropic" checked>
+            <span>三轴各向同性联动</span>
+          </label>
+        </div>
+
+        <div class="preset-row">
+          <span class="preset-label">弹簧预设：</span>
+          <button type="button" class="chip" data-kp-preset="soft">柔顺 (150 / 5)</button>
+          <button type="button" class="chip" data-kp-preset="std">标准 (400 / 12)</button>
+          <button type="button" class="chip" data-kp-preset="stiff">刚性 (700 / 20)</button>
+          <button type="button" class="chip" data-kp-preset="zero">导纳零刚度 (0 / 0)</button>
+        </div>
+
+        <div class="grid-3 kp-grid">
+          <label><span>Kx (N/m)</span><input type="number" id="kp-0" min="0" step="10" value="400"></label>
+          <label><span>Ky (N/m)</span><input type="number" id="kp-1" min="0" step="10" value="400"></label>
+          <label><span>Kz (N/m)</span><input type="number" id="kp-2" min="0" step="10" value="400"></label>
+          <label><span>Krx (Nm/rad)</span><input type="number" id="kp-3" min="0" step="1" value="12"></label>
+          <label><span>Kry (Nm/rad)</span><input type="number" id="kp-4" min="0" step="1" value="12"></label>
+          <label><span>Krz (Nm/rad)</span><input type="number" id="kp-5" min="0" step="1" value="12"></label>
+        </div>
+
+        <div class="sub-label">工具作用点偏移 <code>tool_offset</code>（link6 法兰中心系，单位 mm）</div>
+        <div class="grid-3">
+          <label><span>Offset X (mm)</span><input type="number" id="off-x" step="1" value="0"></label>
+          <label><span>Offset Y (mm)</span><input type="number" id="off-y" step="1" value="0"></label>
+          <label><span>Offset Z (mm)</span><input type="number" id="off-z" step="1" value="220"></label>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary" id="btn-update-spring">更新弹簧与作用点参数</button>
+        </div>
+      </article>
+    </section>
+
+    <!-- Right Column: Target Position Control & Real-Time Plots -->
+    <section class="col">
+      <!-- Card 3: Target Pose & Jog -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>3. 施加目标位置</h2>
+            <p class="hint">在 <code>base_link</code> 下指定末端目标位姿，以 50 Hz 连续发送至驱动</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-sync-pose">↻ 同步当前位姿到输入框</button>
+        </div>
+
+        <div class="action-strip">
+          <button type="button" class="btn btn-accent" id="btn-lock-current">📍 锁定当前位姿（开启弹簧）</button>
+          <button type="button" class="btn btn-primary" id="btn-apply-target">🚀 施加下方目标</button>
+          <button type="button" class="btn btn-danger" id="btn-stop-target">⏹ 停止发送（纯重力补偿零力拖动）</button>
+        </div>
+
+        <div class="pose-grid">
+          <div class="pose-col">
+            <div class="sub-label">位置目标 (mm, base_link)</div>
+            <label><span>X (mm) <em id="act-x">—</em></span><input type="number" id="tgt-x" step="1" value="0"></label>
+            <label><span>Y (mm) <em id="act-y">—</em></span><input type="number" id="tgt-y" step="1" value="0"></label>
+            <label><span>Z (mm) <em id="act-z">—</em></span><input type="number" id="tgt-z" step="1" value="0"></label>
+          </div>
+          <div class="pose-col">
+            <div class="sub-label">姿态目标 RPY (deg, base_link)</div>
+            <label><span>Roll (°) <em id="act-r">—</em></span><input type="number" id="tgt-r" step="1" value="0"></label>
+            <label><span>Pitch (°) <em id="act-p">—</em></span><input type="number" id="tgt-p" step="1" value="0"></label>
+            <label><span>Yaw (°) <em id="act-yaw">—</em></span><input type="number" id="tgt-yaw" step="1" value="0"></label>
+          </div>
+        </div>
+
+        <div class="jog-box">
+          <div class="jog-header">
+            <span class="sub-label" style="margin:0">相对步进微调（点击立即移动目标）</span>
+            <div class="step-select">
+              <span>平动步长:</span>
+              <button type="button" class="chip" data-pos-step="5">5mm</button>
+              <button type="button" class="chip active" data-pos-step="10">10mm</button>
+              <button type="button" class="chip" data-pos-step="20">20mm</button>
+              <button type="button" class="chip" data-pos-step="50">50mm</button>
+              <span style="margin-left:8px">转动:</span>
+              <button type="button" class="chip" data-rot-step="2">2°</button>
+              <button type="button" class="chip active" data-rot-step="5">5°</button>
+              <button type="button" class="chip" data-rot-step="15">15°</button>
+            </div>
+          </div>
+          <div class="jog-grid">
+            <button type="button" class="btn btn-outline btn-sm" data-jog="x" data-dir="-1">−X</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="x" data-dir="1">+X</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="y" data-dir="-1">−Y</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="y" data-dir="1">+Y</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="z" data-dir="-1">−Z</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="z" data-dir="1">+Z</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="r" data-dir="-1">−Roll</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="r" data-dir="1">+Roll</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="p" data-dir="-1">−Pitch</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="p" data-dir="1">+Pitch</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="yaw" data-dir="-1">−Yaw</button>
+            <button type="button" class="btn btn-outline btn-sm" data-jog="yaw" data-dir="1">+Yaw</button>
+          </div>
+        </div>
+
+        <div class="gripper-row">
+          <span class="sub-label" style="margin:0">夹爪快控（实测：<strong id="grip-width">— mm</strong>）</span>
+          <div class="btn-row" style="margin:0">
+            <button type="button" class="btn btn-outline btn-sm" id="btn-grip-open">打开 50mm</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-grip-close">闭合 0mm</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-grip-release">零力释放</button>
+          </div>
+        </div>
+      </article>
+
+      <!-- Card 4: Live Monitoring & Plots -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>4. 实时控制效果监控</h2>
+            <p class="hint">观察直线跟踪、虚拟参考 <code>p_ref</code>、外力退让与稳态误差</p>
+          </div>
+          <div class="plane-controls">
+            <button type="button" class="chip active" data-plane="xy">XY 俯视</button>
+            <button type="button" class="chip" data-plane="xz">XZ 侧视</button>
+            <button type="button" class="chip" data-plane="yz">YZ 正视</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-hist">清空轨迹</button>
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric">
+            <span>位置跟踪误差 ‖Δp‖</span>
+            <strong id="m-err-mm">— mm</strong>
+            <small id="m-dp-mm">Δ: —</small>
+          </div>
+          <div class="metric">
+            <span>姿态跟踪误差</span>
+            <strong id="m-err-deg">— °</strong>
+            <small id="m-pref-mm">p_ref: —</small>
+          </div>
+          <div class="metric">
+            <span>外力 F (N)</span>
+            <strong id="m-force-norm">— N</strong>
+            <small id="m-force-xyz">—</small>
+          </div>
+          <div class="metric">
+            <span>外力矩 M (Nm)</span>
+            <strong id="m-torque-norm">— Nm</strong>
+            <small id="m-torque-xyz">—</small>
+          </div>
+        </div>
+
+        <div class="charts-grid">
+          <div class="chart-box">
+            <div class="chart-title">
+              <span id="traj-title">末端轨迹 (XY, mm)</span>
+              <span class="legend">
+                <i class="dot dot-act"></i>实际
+                <i class="dot dot-ref"></i>虚拟参考
+                <i class="dot dot-tgt"></i>目标
+              </span>
+            </div>
+            <canvas id="canvas-traj" width="380" height="230"></canvas>
+          </div>
+          <div class="chart-box">
+            <div class="chart-title">
+              <span>跟踪误差 (mm) &amp; 三轴外力 (N)</span>
+              <span class="legend">
+                <i class="dot dot-err"></i>误差
+                <i class="dot dot-fx"></i>Fx
+                <i class="dot dot-fy"></i>Fy
+                <i class="dot dot-fz"></i>Fz
+              </span>
+            </div>
+            <canvas id="canvas-ts" width="380" height="230"></canvas>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

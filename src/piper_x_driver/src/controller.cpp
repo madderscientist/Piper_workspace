@@ -188,6 +188,7 @@ void Controller::clear_power_state() {
   cartesian_mit_target.reset();
   mit_received.reset();
   gripper_received_.reset();
+  admittance_.reset();
   reset_dynamics_state(true);
   hold_reason.clear();
   comp_rate.clear();
@@ -482,6 +483,7 @@ void Controller::mit(const MitTarget & raw_cmd) {
   }
   mit_target = command;
   cartesian_mit_target.reset();
+  admittance_.reset();
   const double now = clock_();
   mit_received = now;
   ros_cmd_rate.mark(now);
@@ -519,8 +521,30 @@ void Controller::cartesian_mit(const CartesianMitTarget & raw_cmd) {
   ros_cmd_rate.mark(now);
 }
 
+void Controller::update_external_wrench(
+  const Vec6 & wrench, std::string_view frame_id, double now_s) noexcept
+{
+  for (double v : wrench) {
+    if (!std::isfinite(v)) {
+      return;
+    }
+  }
+  external_wrench_.wrench = wrench;
+  external_wrench_.frame = parse_wrench_frame(frame_id);
+  external_wrench_.received_at = now_s;
+  external_wrench_.valid = true;
+}
+
+void Controller::set_admittance_config(const CartesianAdmittanceConfig & cfg) noexcept {
+  const bool toggled = (admittance_config.enabled != cfg.enabled);
+  admittance_config = cfg;
+  if (toggled || !cfg.enabled) {
+    admittance_.reset();
+  }
+}
+
 MitTarget Controller::compute_cartesian_mit(
-  const CartesianMitTarget & cart, const Feedback & sample) const
+  const CartesianMitTarget & cart, const Feedback & sample)
 {
   Vec6 q_meas{};
   Vec6 q_eff{};
@@ -532,51 +556,37 @@ MitTarget Controller::compute_cartesian_mit(
   MitTarget out;
   out.position = q_meas;
 
-  const Eigen::Map<const Eigen::Matrix<double, 6, 1>> kp_vec(cart.kp.data());
-  if (kp_vec.maxCoeff() <= 0.0) {
-    return out;
-  }
-
-  const Vec6 dq = sample.has_velocity_torque
-    ? sample.velocity
-    : Vec6{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-
-  const FkResult fk = fast_fk(q_eff, cart.tool_offset);
-  const Vec3 & p_curr = fk.centers[6];
-  Eigen::Matrix3d r_curr;
-  for (int r = 0; r < 3; ++r) {
-    for (int c = 0; c < 3; ++c) {
-      r_curr(r, c) = fk.rots[5][r][c];
+  if (!admittance_config.enabled) {
+    const Eigen::Map<const Eigen::Matrix<double, 6, 1>> raw_kp(cart.kp.data());
+    if (raw_kp.maxCoeff() <= 0.0) {
+      return out;
     }
   }
-  const Eigen::Matrix3d r_des = Eigen::Quaterniond(
-    cart.quat_wxyz[0], cart.quat_wxyz[1], cart.quat_wxyz[2], cart.quat_wxyz[3]).toRotationMatrix();
-  Eigen::AngleAxisd aa(r_des * r_curr.transpose());
-  double rot_angle = aa.angle();
-  if (rot_angle > kPi) {
-    rot_angle -= 2.0 * kPi;
-  }
-  const Eigen::Vector3d e_r = aa.axis() * rot_angle;
+
+  const FkResult fk = fast_fk(q_eff, cart.tool_offset);
+  const Eigen::Map<const Eigen::Vector3d> p_curr(fk.centers[6].data());
+  const Eigen::Matrix3d r_curr =
+    Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(&fk.rots[5][0][0]);
 
   Eigen::Matrix<double, 6, 6> j_mat;
   for (int i = 0; i < 6; ++i) {
-    const Eigen::Vector3d z_i(fk.axes[i][0], fk.axes[i][1], fk.axes[i][2]);
-    const Eigen::Vector3d r_i(
-      p_curr[0] - fk.origins[i][0],
-      p_curr[1] - fk.origins[i][1],
-      p_curr[2] - fk.origins[i][2]);
-    j_mat.block<3, 1>(0, i) = z_i.cross(r_i);
+    const Eigen::Map<const Eigen::Vector3d> z_i(fk.axes[i].data());
+    const Eigen::Map<const Eigen::Vector3d> o_i(fk.origins[i].data());
+    j_mat.block<3, 1>(0, i) = z_i.cross(p_curr - o_i);
     j_mat.block<3, 1>(3, i) = z_i;
   }
 
-  constexpr double kReg = 1e-4;
-  constexpr double kTargetModalZeta = 0.75;
-  constexpr double kDelayCompS = 0.008;
-  constexpr double kMaxCanRate = 55.0;
-  constexpr double kModalZeta = 0.44;
+  // 阶段 1：高通 20 kHz 电机 ESC 零延迟稳定阻尼（抑制 >22 rad/s 腕部高频与 10 ms CAN 延迟负阻尼）
+  //       + 低频 200 Hz 严格半正定任务空间解耦阻尼（3x3 闭式特征分解，零平转耦合）
+  constexpr double kHfCutoffOmega = 22.0;
+  constexpr double kHfZeta = 0.70;
+  constexpr double kDelayCompS = 0.010;
+  constexpr double kTaskDampingZeta = 0.85;
+  constexpr double kMaxCanRate = 22.0;
   static constexpr std::array<long, 6> kCarrierLsbMult = {{2, 2, 2, 6, 6, 6}};
+  static const std::string kDefaultEffector = "teaching_handle";
 
-  const std::string eff_name = effector.has_value() ? effector->model : "teaching_handle";
+  const std::string & eff_name = effector.has_value() ? effector->model : kDefaultEffector;
   const std::optional<double> eff_mass =
     effector.has_value() ? std::optional<double>(effector->mass_kg) : std::nullopt;
   const std::optional<Vec3> eff_com =
@@ -585,95 +595,125 @@ MitTarget Controller::compute_cartesian_mit(
     ? gravity_model->inertias(q_meas, eff_name, eff_mass, eff_com)
     : joint_inertias(q_meas, eff_name, eff_mass, eff_com);
 
-  Eigen::Matrix<double, 6, 1> m_vec;
-  Eigen::Matrix<double, 6, 1> sqrt_m;
-  Eigen::Matrix<double, 6, 1> inv_sqrt_m;
-  for (int i = 0; i < 6; ++i) {
-    const double m_i = std::max(inertias[i], 1e-6);
-    m_vec(i) = m_i;
-    sqrt_m(i) = std::sqrt(m_i);
-    inv_sqrt_m(i) = 1.0 / sqrt_m(i);
+  const Eigen::Matrix<double, 6, 1> m_vec =
+    Eigen::Map<const Eigen::Matrix<double, 6, 1>>(inertias.data()).cwiseMax(1e-6);
+  const Eigen::Matrix<double, 6, 1> inv_m = m_vec.cwiseInverse();
+  const Eigen::Matrix<double, 6, 1> inv_sqrt_m = inv_m.cwiseSqrt();
+
+  // 任务空间移动度块 A_vv = J_v M^{-1} J_v^T, A_ww = J_w M^{-1} J_w^T（供有效惯量、延迟带宽推导与 3x3 裁剪复用）
+  const auto j_v = j_mat.topRows<3>();
+  const auto j_w = j_mat.bottomRows<3>();
+  const Eigen::Matrix3d a_vv = j_v * inv_m.asDiagonal() * j_v.transpose();
+  const Eigen::Matrix3d a_ww = j_w * inv_m.asDiagonal() * j_w.transpose();
+  const double m_eff = (a_vv.trace() > 1e-6) ? std::clamp(3.0 / a_vv.trace(), 0.4, 8.0) : 1.5;
+  const double i_eff = (a_ww.trace() > 1e-6) ? std::clamp(3.0 / a_ww.trace(), 0.005, 0.5) : 0.03;
+
+  // 阶段 2（可选）：200 Hz 外环标量各向同性解耦导纳（合并在同一控制周期内，默认关闭）
+  Eigen::Vector3d p_des;
+  Eigen::Matrix3d r_des;
+  Eigen::Vector3d v_ff = Eigen::Vector3d::Zero();
+  Eigen::Vector3d w_ff = Eigen::Vector3d::Zero();
+  Vec6 eff_kp;
+  if (admittance_config.enabled) {
+    const auto adm = admittance_.step(
+      cart, p_curr, r_curr, external_wrench_, admittance_config, clock_(), m_eff, i_eff);
+    p_des = adm.position;
+    r_des = adm.rotation;
+    v_ff = adm.linear_velocity;
+    w_ff = adm.angular_velocity;
+    eff_kp = adm.kp;
+  } else {
+    p_des = Eigen::Map<const Eigen::Vector3d>(cart.position.data());
+    r_des = Eigen::Quaterniond(
+      cart.quat_wxyz[0], cart.quat_wxyz[1],
+      cart.quat_wxyz[2], cart.quat_wxyz[3]).toRotationMatrix();
+    eff_kp = cart.kp;
   }
 
+  const Eigen::Map<const Eigen::Matrix<double, 6, 1>> kp_vec(eff_kp.data());
+  if (kp_vec.maxCoeff() <= 0.0) {
+    return out;
+  }
+
+  const Vec6 dq = sample.has_velocity_torque
+    ? sample.velocity
+    : Vec6{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  const Eigen::Vector3d e_r = rotation_error_vec(r_des, r_curr);
+
+  // 仅将高频模态（w_hf = omega^2 / (omega^2 + omega_c^2)）交给 20 kHz 硬件 ESC 阻尼
   const Eigen::Matrix<double, 6, 6> k_q = j_mat.transpose() * kp_vec.asDiagonal() * j_mat;
-  Eigen::Matrix<double, 6, 6> k_q_reg = k_q;
-  k_q_reg.diagonal().array() += kReg;
-  const Eigen::LLT<Eigen::Matrix<double, 6, 6>> llt(k_q_reg);
-  Vec6 k_schur{};
-  if (llt.info() == Eigen::Success) {
-    const Eigen::Matrix<double, 6, 6> c_q = llt.solve(Eigen::Matrix<double, 6, 6>::Identity());
-    for (int i = 0; i < 6; ++i) {
-      const double c_ii = c_q(i, i);
-      k_schur[i] = (c_ii > 1e-9) ? std::max(0.0, (1.0 / c_ii) - kReg) : 0.0;
-    }
-  }
-  const Vec6 kd_schur = max_critical_kd(
-    k_schur, eff_name, gravity_model.has_value() ? &(*gravity_model) : nullptr);
-
-  Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig(
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig_k(
     inv_sqrt_m.asDiagonal() * k_q * inv_sqrt_m.asDiagonal());
-  Vec6 kd_modal{};
-  Eigen::Matrix<double, 6, 1> omega = Eigen::Matrix<double, 6, 1>::Zero();
-  if (eig.info() == Eigen::Success) {
-    const auto & vals = eig.eigenvalues();
-    const auto & vecs = eig.eigenvectors();
+  Eigen::Matrix<double, 6, 1> kd_hf = Eigen::Matrix<double, 6, 1>::Zero();
+  if (eig_k.info() == Eigen::Success) {
+    Eigen::Matrix<double, 6, 1> r_hf;
     for (int m = 0; m < 6; ++m) {
-      omega(m) = std::sqrt(std::max(vals(m), 0.0));
+      const double w2 = std::max(eig_k.eigenvalues()(m), 0.0);
+      const double w_hf = w2 / (w2 + kHfCutoffOmega * kHfCutoffOmega);
+      r_hf(m) = w_hf * (2.0 * kHfZeta * std::sqrt(w2) + kDelayCompS * w2);
     }
-    for (int i = 0; i < 6; ++i) {
-      double sqrt_a_ii = 0.0;
-      for (int m = 0; m < 6; ++m) {
-        sqrt_a_ii += vecs(i, m) * vecs(i, m) * omega(m);
-      }
-      kd_modal[i] = 2.0 * kModalZeta * inertias[i] * sqrt_a_ii;
-    }
+    kd_hf = m_vec.cwiseProduct(eig_k.eigenvectors().cwiseAbs2() * r_hf);
   }
-
   for (int i = 0; i < 6; ++i) {
-    out.kd[i] = std::clamp(
-      std::max({2.0 * MIT_KD_LSB[i], kd_schur[i], kd_modal[i]}), 0.0, 100.0);
+    out.kd[i] = std::clamp(std::max(2.0 * MIT_KD_LSB[i], kd_hf(i)), 0.0, 100.0);
   }
 
-  // Complementary 200 Hz modal damping: fill only the shortfall below the delay-compensated
-  // target modal decay rate not already supplied by 20 kHz motor hardware kd.
-  Eigen::Matrix<double, 6, 1> tau_damp = Eigen::Matrix<double, 6, 1>::Zero();
-  if (eig.info() == Eigen::Success) {
-    const auto & vecs = eig.eigenvectors();
-    Eigen::Matrix<double, 6, 1> r_can;
-    for (int m = 0; m < 6; ++m) {
-      double r_foc = 0.0;
-      for (int i = 0; i < 6; ++i) {
-        r_foc += vecs(i, m) * vecs(i, m) * (out.kd[i] / m_vec(i));
-      }
-      const double r_target = 2.0 * kTargetModalZeta * omega(m) + kDelayCompS * omega(m) * omega(m);
-      r_can(m) = std::clamp(r_target - r_foc, 0.0, kMaxCanRate);
+  const Eigen::Vector3d d_v_vec =
+    (2.0 * kTaskDampingZeta) * (m_eff * kp_vec.head<3>().cwiseMax(0.0)).cwiseSqrt();
+  const Eigen::Vector3d d_w_vec =
+    (2.0 * kTaskDampingZeta) * (i_eff * kp_vec.tail<3>().cwiseMax(0.0)).cwiseSqrt();
+
+  // 代数降维：M^{-1/2} J_b^T D_b J_b M^{-1/2} 的 3 个非零特征值恒等于 3x3 对称阵
+  // G_b = D_b^{1/2} A_bb D_b^{1/2} 的特征值；用闭式解析 computeDirect(3x3) 裁剪后，
+  // J_b^T * f_damp 与原 6x6 特征裁剪在机器精度内完全等价且零平转耦合。
+  auto damped_block_wrench = [&](
+    const Eigen::Matrix3d & a_bb,
+    const Eigen::Vector3d & d_vec,
+    const Eigen::Vector3d & v_task) -> Eigen::Vector3d
+  {
+    const Eigen::Vector3d s = d_vec.cwiseSqrt();
+    if (s.maxCoeff() <= 0.0) {
+      return Eigen::Vector3d::Zero();
     }
-    const Eigen::Map<const Eigen::Matrix<double, 6, 1>> dq_vec(dq.data());
-    const Eigen::Matrix<double, 6, 1> modal_vel = vecs.transpose() * sqrt_m.cwiseProduct(dq_vec);
-    tau_damp = sqrt_m.cwiseProduct(vecs * r_can.cwiseProduct(modal_vel));
-  }
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig;
+    eig.computeDirect(s.asDiagonal() * a_bb * s.asDiagonal());
+    if (eig.info() != Eigen::Success) {
+      return Eigen::Vector3d::Zero();
+    }
+    Eigen::Vector3d scale;
+    for (int k = 0; k < 3; ++k) {
+      const double lam = eig.eigenvalues()(k);
+      scale(k) = (lam > kMaxCanRate) ? (kMaxCanRate / lam) : 1.0;
+    }
+    const Eigen::Vector3d z = eig.eigenvectors().transpose() * s.cwiseProduct(v_task);
+    return s.cwiseProduct(eig.eigenvectors() * scale.cwiseProduct(z));
+  };
 
-  Eigen::Matrix<double, 6, 1> wrench_spring;
-  for (int a = 0; a < 6; ++a) {
-    const double err_a = (a < 3) ? (cart.position[a] - p_curr[a]) : e_r(a - 3);
-    wrench_spring(a) = cart.kp[a] * err_a;
-  }
+  const Eigen::Map<const Eigen::Matrix<double, 6, 1>> dq_vec(dq.data());
+  const Eigen::Matrix<double, 6, 1> v_ee = j_mat * dq_vec;
 
-  const Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_spring - tau_damp;
-  Vec6 tau_cart{};
+  Eigen::Matrix<double, 6, 1> wrench_net;
+  wrench_net.head<3>() =
+    kp_vec.head<3>().cwiseProduct(p_des - p_curr) -
+    damped_block_wrench(a_vv, d_v_vec, v_ee.head<3>() - v_ff);
+  wrench_net.tail<3>() =
+    kp_vec.tail<3>().cwiseProduct(e_r) -
+    damped_block_wrench(a_ww, d_w_vec, v_ee.tail<3>() - w_ff);
+
+  const Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_net;
   for (int i = 0; i < 6; ++i) {
     const double t_max = 8.0 * JOINT_TORQUE_B[i] * JOINT_TORQUE_C[i];
-    tau_cart[i] = std::clamp(tau_raw(i), -t_max, t_max);
+    const double tau_i = std::clamp(tau_raw(i), -t_max, t_max);
     // Fold Cartesian spring torque into an exact quantized positive kp carrier so the
     // motor ESC 20 kHz position & velocity loops remain active with zero quantization drift.
     const double kp_foc = static_cast<double>(kCarrierLsbMult[i]) * MIT_KP_LSB[i];
     const double dq_fold = std::clamp(
-      tau_cart[i] / kp_foc,
+      tau_i / kp_foc,
       std::max(-0.8, -11.5 - q_meas[i]),
       std::min(0.8, 11.5 - q_meas[i]));
     out.kp[i] = kp_foc;
     out.position[i] = q_meas[i] + dq_fold;
-    out.torque[i] = tau_cart[i] - kp_foc * dq_fold;
+    out.torque[i] = tau_i - kp_foc * dq_fold;
   }
   return out;
 }
@@ -682,6 +722,7 @@ void Controller::release_mit() {
   mit_target.reset();
   cartesian_mit_target.reset();
   mit_received.reset();
+  admittance_.reset();
 }
 
 void Controller::reset_wrench_estimation() {
@@ -1039,6 +1080,7 @@ Feedback Controller::watchdog(bool compute_wrench) {
         if (mit_target.has_value() || cartesian_mit_target.has_value()) {
           mit_target.reset();
           cartesian_mit_target.reset();
+          admittance_.reset();
           arm_.grip((*sample->position)[6], 0.0);
         }
         command = gravity_command(*sample);

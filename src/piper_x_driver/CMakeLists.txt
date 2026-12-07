@@ -113,10 +113,10 @@ if(PIPER_IPO_SUPPORTED)
   )
 endif()
 
-install(PROGRAMS scripts/damping scripts/can_up
+install(PROGRAMS scripts/damping scripts/can_up scripts/web
   DESTINATION lib/${PROJECT_NAME}
 )
-install(DIRECTORY config launch
+install(DIRECTORY config launch web
   DESTINATION share/${PROJECT_NAME}
 )
 install(FILES README.md CAN_PROTOCOL.md

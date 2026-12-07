@@ -160,14 +160,16 @@ $$
   - **命令行工具**：可通过 `ros2 run piper_x_driver damping --kp 60 60 60 12 8 8 --effector teaching_handle` 直接算出 `kd: [9.25, 9.31, 4.51, 0.6, 0.49, 0.13]` 填入配置文件；
   - **运行时负数自动推导**：当上层 `MitCommand` 或配置文件将某轴 `kd` 传为负数（如 `-1.0`）时，驱动层 `Controller` 自动根据当前机械臂末端负载与 `kp` 推导出对应阻尼下发。
 
-### 2.1 任务空间末端笛卡尔 MIT 阻抗控制 (`command/cartesian_mit`)
+### 2.1 任务空间末端笛卡尔 MIT 阻抗与合并外环导纳控制 (`command/cartesian_mit`)
 
 针对末端加装力传感器或长短可变工具的柔顺接触任务（不使用固件原生法兰位置模式 `0x152..0x154`），驱动在 `mode == 'mit'` 下同时监听 `command/mit` 与 `command/cartesian_mit`：
 
-- **双话题互斥接管与统一超时回退**：两者共享 `0.2 s` 看门狗计时窗口，最新收到哪一路目标即立即生效并清空另一路目标，无需切换驱动模式；超时未收到新目标时统一回退至当前实测姿态重力支撑。
-- **200 Hz 内环任意工具偏移解算**：当 `cartesian_mit_target` 生效时，`Controller::compute_cartesian_mit` 每个 `5 ms` 周期读取最新关节位置/速度反馈，按消息携带的实时 `tool_offset`（**相对于最后一个关节 J6 输出法兰端面中心**、在驱动 `link6` 坐标系下的 `[x, y, z] m`）计算正运动学、基座系 $6 \times 6$ 几何雅可比 $J(q, r_{\text{tool}})$ 与诱导刚度 $K_q = J^T K_{\text{cart}} J$，由三维位置误差、轴角姿态误差计算无交叉耦合的弹簧力矩 $J(q, r_{\text{tool}})^T K_{\text{cart}} e$，并扣除延迟补偿后的互补模态阻尼力矩 $D_{q,\text{can}} \dot{q}$。
-- **20 kHz 电机载波守恒折合与互补全模态阻尼**：驱动对质量归一化刚度 $M^{-1/2} K_q M^{-1/2}$ 做特征分解，先按舒尔补临界阻尼与谱平方根包络计算电机 20 kHz 硬件阻尼 `kd`，再仅对未被 `kd` 覆盖的模态阻尼缺口在 200 Hz 内环通过半正定对称矩阵 $D_{q,\text{can}} = M^{1/2} V \operatorname{diag}(r_{\text{can}}) V^T M^{1/2}$ 补齐（含 CAN 延迟相位补偿与 $55\text{ s}^{-1}$ 速率上限，既避免各向同性近似导致的轴向欠阻尼，也不重复阻尼高频模态）；随后将 $\tau_{\text{cart}}$ 守恒折合进整数量化步长的正载波刚度 $k_{p,\text{foc}, i} = m_i \cdot \text{MIT\_KP\_LSB}_i$（确保电机驱动器内部 ~20 kHz 位置/速度环激活且零量化漂移，跳过关节自适应刚度 $s_a$，静摩擦破除按完整关节弹簧总力矩驱动）。
-- **统一走关节 MIT CAN 通道下发**：折合生成的 `MitTarget` 进入同一 `send_mit` 流程，照常叠加标定重力补偿 $g(q)$ 与关节摩擦补偿 $f(q, \dot{q})$，最终编码为标准 `0x151 + 0x15A..0x15F` MIT CAN 报文批量下发。
+- **双话题互斥接管与统一超时回退**：两者共享 `0.2 s` 看门狗计时窗口，最新收到哪一路目标即立即生效并清空另一路目标，无需切换驱动模式；超时未收到新目标时统一回退至当前实测姿态重力支撑并自动重置导纳状态。
+- **200 Hz 内环频率分频 + 任务空间分块解耦阻尼**：当 `cartesian_mit_target` 生效时，`Controller::compute_cartesian_mit` 每个 `5 ms` 周期读取最新关节位置/速度反馈，按消息携带的实时 `tool_offset`（**相对于最后一个关节 J6 输出法兰端面中心**、在驱动 `link6` 坐标系下的 `[x, y, z] m`）计算正运动学与基座系 $6 \times 6$ 几何雅可比 $J(q, r_{\text{tool}})$：
+  - **20 kHz 高通电机 ESC 阻尼**：对质量归一化刚度 $M^{-1/2} K_q M^{-1/2}$ 做特征分解，按高通权重 $w_{\text{hf}} = \omega^2 / (\omega^2 + 22^2)$ 仅把 $>22\text{ rad/s}$ 的腕部高频模态与 `10 ms` CAN 延迟负阻尼交给电机硬件 `kd`，避免低频主运动被关节空间对角阻尼拉偏；
+  - **200 Hz 任务空间分块解耦阻尼（$3\times 3$ 闭式解析降维）**：平动块与转动块独立由移动度矩阵 $A_{vv} = J_v M^{-1} J_v^T$、$A_{\omega\omega} = J_\omega M^{-1} J_\omega^T$ 构造 $3\times 3$ 对称阵 $G_b = D_b^{1/2} A_{bb} D_b^{1/2}$，经闭式特征分解按 `22 s⁻¹` 速率上限逐模态裁剪，与弹簧力合并后单次投影 $\tau_{\text{raw}} = J^T(\mathcal{F}_{\text{spring}} - \mathcal{F}_{\text{damp}})$，在机器精度内严格保持半正定无源与零平转耦合；
+  - **载波守恒折合**：将 $\tau_{\text{cart}}$ 守恒折合进整数量化步长的正载波刚度 $k_{p,\text{foc}, i} = m_i \cdot \text{MIT\_KP\_LSB}_i$（确保电机驱动器内部 ~20 kHz 位置/速度环激活且零量化漂移，跳过关节自适应刚度 $s_a$，静摩擦破除按完整关节弹簧总力矩驱动），再经 `send_mit` 叠加重力与摩擦补偿编码为标准 `0x151 + 0x15A..0x15F` MIT CAN 报文下发。
+- **200 Hz 合并外环各向同性导纳（可选，默认关闭）**：当 ROS 参数 `admittance_enabled:=true` 时，驱动在同一 200 Hz 周期内先经 `CartesianAdmittance::step` 运行 6 维标量各向同性解耦导纳（订阅 `admittance_wrench_topic`，默认 `wrench_stamped`，兼容 `link6` / `base_link` / `wrench_sensor` 帧，自动按 `tool_offset` 做力臂搬移并施加一阶低通、各向同性范数死区、速度限幅、防 windup 滞后钳位与断流安全退化），输出参考位姿 $(p_{\text{ref}}, R_{\text{ref}})$ 与高刚度跟踪目标给上述内环执行，使自由空间移动方向与外力顺应方向严格各向同性且无平转耦合。常用动态参数：`admittance_enabled`、`admittance_mass_kg`（`2.0`）、`admittance_inertia_kgm2`（`0.06`）、`admittance_damping_ratio`（`0.95`）、`admittance_inner_kp_pos`（`800.0`）、`admittance_inner_kp_rot`（`24.0`）、`admittance_wrench_lpf_hz`（`25.0`）、`admittance_force_deadzone_n`（`0.35`）、`admittance_torque_deadzone_nm`（`0.02`）、`admittance_max_vel_mps`（`0.5`）、`admittance_max_omega_radps`（`2.0`）、`admittance_max_pos_lag_m`（`0.05`）、`admittance_max_rot_lag_rad`（`0.35`）、`admittance_wrench_timeout_s`（`0.1`）。
 
 ---
 
@@ -337,7 +339,7 @@ $$
 | JSON 键 | 内容与单位 |
 |---|---|
 | `configuration` | 当前臂 `id/name/namespace/can_port`、`end_effector`、`gravity_scale`、`friction_scale`、`gravity_config`、`friction_config`、`debug_kp/debug_kd`、`config_file`、当前 `effector` 详情及全部可选 `effectors` |
-| `mode`, `mit_ready`, `cartesian_mit_active` | 驱动内部模式（`standby/joint/point/linear/mit/drag/hold`）、外部 MIT 就绪标志（`ctrl_mode==1 && mode_feedback==6`）及当前是否由 `command/cartesian_mit` 驱动 |
+| `mode`, `mit_ready`, `cartesian_mit_active`, `admittance_enabled`, `admittance` | 驱动内部模式（`standby/joint/point/linear/mit/drag/hold`）、外部 MIT 就绪标志（`ctrl_mode==1 && mode_feedback==6`）、当前是否由 `command/cartesian_mit` 驱动、外环导纳开关，以及 `admittance` 实时配置与状态对象（`mass_kg`、`inertia_kgm2`、`damping_ratio`、`inner_kp_pos/rot`、`ref_position`、`ext_force`、`ext_torque`、`wrench_fresh` 等） |
 | `mit_target` | 当前活动的外部关节 MIT 6 轴目标角（`rad`，笛卡尔 MIT 活动、无外部目标或回退重力补偿时为 `null`） |
 | `joint_lower`, `joint_upper` | 前端滑条推荐初始显示跨度（`rad`，非驱动命令限位） |
 | `gravity_torque`, `friction_torque` | 当前 6 轴重力补偿力矩 $g_i(q)$ 与旋转关节摩擦补偿力矩 $f_i(q,\dot{q})$（`Nm`） |
@@ -359,7 +361,8 @@ $$
 | `command/joints` | [`JointCommand`](../piper_x_interfaces/msg/JointCommand.msg) | Reliable, Depth 10 | `position[6]`（`rad`）+ `speed_percent`（`1..100`）。`joint` 模式下发 `0x151` + `0x155..157`；`mit` 模式下仅更新 MIT 目标位置 `position[6]`（保留当前或预设 `kp/kd/velocity/torque`） |
 | `command/cartesian` | [`CartesianCommand`](../piper_x_interfaces/msg/CartesianCommand.msg) | Reliable, Depth 10 | `pose[6]`（`[x,y,z,roll,pitch,yaw]`，`m/rad`）+ `speed_percent`（`1..100`）；需先通过 `set_mode` 选择 `point`（MoveP）或 `linear`（MoveL），每次下发时驱动将 `0x151`（速度与模式）与 `0x152..154` 目标帧合并批量发送 |
 | `command/mit` | [`MitCommand`](../piper_x_interfaces/msg/MitCommand.msg) | Best-Effort, Depth 5 | 六轴关节侧 `position[6]`（`±12.5 rad`）、`velocity[6]`（`±45 rad/s`）、`kp[6]`（`0..500 Nm/rad`）、`kd[6]`（传入 `< 0` 如 `-1.0` 时由驱动自动推导最大临界阻尼）、`torque[6]`（额外前馈 `Nm`）；与 `command/cartesian_mit` 互斥接管，输入超时窗口 `0.2 s`，每周期驱动将 `0x151` MIT 保活帧与 `0x15A..15F` 六轴帧合并批量下发 |
-| `command/cartesian_mit` | [`CartesianMitCommand`](../piper_x_interfaces/msg/CartesianMitCommand.msg) | Best-Effort, Depth 5 | `base_link` 系目标位置 `position[3]`（`m`）、`link6` 目标姿态四元数 `quat_wxyz[4]`、**相对于最后一个关节 J6 输出法兰端面中心**的 `link6` 系实时工具偏移 `tool_offset[3]`（`m`）与笛卡尔刚度 `kp[6]`（任务空间与电机 20 kHz 模态阻尼均由驱动根据实时 `q`、`tool_offset`、惯量与 `kp` 自动生成）；与 `command/mit` 互斥接管，在驱动 200 Hz 内环解算后同样经 `0x151 + 0x15A..15F` MIT 报文下发 |
+| `command/cartesian_mit` | [`CartesianMitCommand`](../piper_x_interfaces/msg/CartesianMitCommand.msg) | Best-Effort, Depth 5 | `base_link` 系目标位置 `position[3]`（`m`）、`link6` 目标姿态四元数 `quat_wxyz[4]`、**相对于最后一个关节 J6 输出法兰端面中心**的 `link6` 系实时工具偏移 `tool_offset[3]`（`m`）与笛卡尔刚度 `kp[6]`（200 Hz 任务空间解耦阻尼与 20 kHz 高通电机阻尼自动生成；开启 `admittance_enabled` 时自动串联同频外环各向同性导纳）；与 `command/mit` 互斥接管，经 `0x151 + 0x15A..15F` MIT 报文下发 |
+| `wrench_stamped` | `geometry_msgs/msg/WrenchStamped` | SensorData | 由 `admittance_wrench_topic` 指定（默认 `wrench_stamped`），供 200 Hz 合并外环导纳读取外部六维力（兼容 `link6`、`base_link` 与旧 `wrench_sensor` 帧） |
 | `command/gripper` | [`GripperCommand`](../piper_x_interfaces/msg/GripperCommand.msg) | Best-Effort, Depth 5 | 夹爪总开度 `width`（`0..0.1 m`）与力控参数 `effort`（`0..5`；配置了夹爪摩擦模型时自动叠加非周期摩擦补偿；`effort <= 0` 为释放或被动捏合摩擦辅助），下发 `0x159` |
 
 ### 6.3 提供的 ROS 2 服务
@@ -374,7 +377,28 @@ $$
 
 ---
 
-## 7. 相关文档
+## 7. 内置 Web 调参台（虚拟质量、弹簧刚度与目标位置实测）
+
+`piper_x_driver` 内置了零前端外部依赖的轻量 Web 调参台（默认监听 `0.0.0.0:8094`，本机访问 `http://127.0.0.1:8094/`，局域网远程直接访问 `http://<工控机IP>:8094/`），作为纯 ROS 2 客户端运行，用于直接上手测试 200 Hz 解耦阻抗与外环导纳手感：
+
+```bash
+# 方式 1：随驱动一起自动启动（默认 web:=true, web_port:=8094）
+ros2 launch piper_x_driver all_arms.launch.py
+# 如需禁用自动启动 Web：
+ros2 launch piper_x_driver all_arms.launch.py web:=false
+
+# 方式 2：独立启动（连接已运行的驱动节点，无需重启驱动）
+ros2 run piper_x_driver web --port 8094
+```
+
+- **末端虚拟质量与导纳参数**：在线读写驱动动态 ROS 参数（`admittance_enabled`、`admittance_mass_kg`、`admittance_inertia_kgm2`、`admittance_damping_ratio`、`admittance_inner_kp_pos/rot` 及滤波/死区/限幅等），提供轻快/标准/沉稳预设，实时生效。
+- **虚拟弹簧刚度与作用点**：实时设置 6 轴 `kp`（支持三轴各向同性联动或单轴独立）与 `tool_offset`（`link6` 系 mm）。
+- **目标位置施加与微调**：支持锁定当前位姿、输入 `base_link` 绝对 `[X, Y, Z, Roll, Pitch, Yaw]` 目标、相对步进微调（`±5/10/20/50 mm` 与 `±2/5/15°`），以 50 Hz 发送 `command/cartesian_mit`；点击“停止发送”立即回退为零力重力+摩擦补偿。同时提供使能/失能、切 MIT、PaXini 负载清零（`tare` / `clear_tare`）与夹爪快控。
+- **实时可视化**：XY/XZ/YZ 平面轨迹图（实际末端 vs 虚拟参考 `p_ref` vs 目标点）以及跟踪误差与三轴外力时序曲线。
+
+---
+
+## 8. 相关文档
 
 - [CAN 层能力与逐条报文参考 (`CAN_PROTOCOL.md`)](CAN_PROTOCOL.md)
 - [关节摩擦力标定与模型详解 (`piper_friction`)](../piper_friction/README.md)

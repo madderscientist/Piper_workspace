@@ -5,11 +5,53 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
 namespace piper_x_driver {
 namespace {
+
+struct AdmParamSpec {
+  const char * name;
+  double CartesianAdmittanceConfig::* field;
+  double min_val;
+  bool strict_min;
+};
+
+constexpr std::array<AdmParamSpec, 18> kAdmParamSpecs = {{
+  {"admittance_mass_kg", &CartesianAdmittanceConfig::mass_kg, 0.2, false},
+  {"admittance_inertia_kgm2", &CartesianAdmittanceConfig::inertia_kgm2, 0.005, false},
+  {"admittance_damping_ratio", &CartesianAdmittanceConfig::damping_ratio, 0.1, false},
+  {"admittance_damping_pos", &CartesianAdmittanceConfig::damping_pos, 0.0, false},
+  {"admittance_damping_rot", &CartesianAdmittanceConfig::damping_rot, 0.0, false},
+  {"admittance_min_damping_pos", &CartesianAdmittanceConfig::min_damping_pos, 0.0, false},
+  {"admittance_min_damping_rot", &CartesianAdmittanceConfig::min_damping_rot, 0.0, false},
+  {"admittance_inner_kp_pos", &CartesianAdmittanceConfig::inner_kp_pos, 0.0, true},
+  {"admittance_inner_kp_rot", &CartesianAdmittanceConfig::inner_kp_rot, 0.0, true},
+  {"admittance_vel_ff_lpf_hz", &CartesianAdmittanceConfig::vel_ff_lpf_hz, -1e9, false},
+  {"admittance_wrench_lpf_hz", &CartesianAdmittanceConfig::wrench_lpf_hz, 0.0, false},
+  {"admittance_force_deadzone_n", &CartesianAdmittanceConfig::force_deadzone_n, 0.0, false},
+  {"admittance_torque_deadzone_nm", &CartesianAdmittanceConfig::torque_deadzone_nm, 0.0, false},
+  {"admittance_max_vel_mps", &CartesianAdmittanceConfig::max_vel_mps, 0.0, false},
+  {"admittance_max_omega_radps", &CartesianAdmittanceConfig::max_omega_radps, 0.0, false},
+  {"admittance_max_pos_lag_m", &CartesianAdmittanceConfig::max_pos_lag_m, 0.0, false},
+  {"admittance_max_rot_lag_rad", &CartesianAdmittanceConfig::max_rot_lag_rad, 0.0, false},
+  {"admittance_wrench_timeout_s", &CartesianAdmittanceConfig::wrench_timeout_s, 0.0, false},
+}};
+
+bool validate_adm_param(const AdmParamSpec & spec, double val, std::string & reason) {
+  if (!std::isfinite(val)) {
+    reason = std::string(spec.name) + " must be finite";
+    return false;
+  }
+  if (spec.strict_min ? (val <= spec.min_val) : (val < spec.min_val)) {
+    reason = std::string(spec.name) + (spec.strict_min ? " must be > " : " must be >= ") +
+      std::to_string(spec.min_val);
+    return false;
+  }
+  return true;
+}
 
 void append_json_vec6(std::string & out, const Vec6 & v) {
   out.push_back('[');
@@ -105,6 +147,19 @@ DriverNode::DriverNode(
     "adaptive_stiffness_power", arm_config_.adaptive_stiffness_power);
   this->declare_parameter<double>("offset_ramp_s", arm_config_.offset_ramp_s);
 
+  // 阶段 2：200 Hz 合并外环各向同性解耦导纳参数（默认关闭以保持无力传感器向后兼容）
+  CartesianAdmittanceConfig adm_cfg;
+  adm_cfg.enabled = this->declare_parameter<bool>("admittance_enabled", adm_cfg.enabled);
+  this->declare_parameter<std::string>("admittance_wrench_topic", "wrench_stamped");
+  for (const auto & spec : kAdmParamSpecs) {
+    const double val = this->declare_parameter<double>(spec.name, adm_cfg.*(spec.field));
+    std::string reason;
+    if (!validate_adm_param(spec, val, reason)) {
+      throw std::invalid_argument(reason);
+    }
+    adm_cfg.*(spec.field) = val;
+  }
+
   if (custom_arm) {
     arm_ = std::move(custom_arm);
   } else {
@@ -136,6 +191,7 @@ DriverNode::DriverNode(
     this->get_parameter("offset_ramp_s").as_double(),
     arm_config_.kp,
     arm_config_.kd);
+  control_->set_admittance_config(adm_cfg);
 
   param_cb_handle_ = this->add_on_set_parameters_callback(
     std::bind(&DriverNode::on_parameters_set, this, std::placeholders::_1));
@@ -201,6 +257,13 @@ DriverNode::DriverNode(
   gripper_sub_ = this->create_subscription<piper_x_interfaces::msg::GripperCommand>(
     "command/gripper", realtime_qos,
     std::bind(&DriverNode::on_gripper_cmd, this, std::placeholders::_1));
+  const std::string adm_wrench_topic =
+    this->get_parameter("admittance_wrench_topic").as_string();
+  if (!adm_wrench_topic.empty()) {
+    external_wrench_sub_ = this->create_subscription<geometry_msgs::msg::WrenchStamped>(
+      adm_wrench_topic, rclcpp::SensorDataQoS(),
+      std::bind(&DriverNode::on_external_wrench, this, std::placeholders::_1));
+  }
   teaching_sub_ = this->create_subscription<std_msgs::msg::Bool>(
     "/bilateral_teaching/active", realtime_qos,
     std::bind(&DriverNode::on_teaching, this, std::placeholders::_1));
@@ -297,6 +360,8 @@ rcl_interfaces::msg::SetParametersResult DriverNode::on_parameters_set(
   result.successful = true;
   ControllerReconfigureArgs updates;
   bool any = false;
+  CartesianAdmittanceConfig next_adm = control_->admittance_config;
+  bool adm_changed = false;
   std::optional<bool> next_wrench_param;
   for (const auto & param : parameters) {
     const std::string & name = param.get_name();
@@ -351,6 +416,28 @@ rcl_interfaces::msg::SetParametersResult DriverNode::on_parameters_set(
       if (!get_num(val)) return result;
       updates.offset_ramp_s = val;
       any = true;
+    } else if (name == "admittance_enabled") {
+      if (param.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
+        result.successful = false;
+        result.reason = "admittance_enabled must be bool";
+        return result;
+      }
+      next_adm.enabled = param.as_bool();
+      adm_changed = true;
+    } else {
+      for (const auto & spec : kAdmParamSpecs) {
+        if (name != spec.name) {
+          continue;
+        }
+        if (!get_num(val)) return result;
+        if (!validate_adm_param(spec, val, result.reason)) {
+          result.successful = false;
+          return result;
+        }
+        next_adm.*(spec.field) = val;
+        adm_changed = true;
+        break;
+      }
     }
   }
   if (any) {
@@ -361,6 +448,9 @@ rcl_interfaces::msg::SetParametersResult DriverNode::on_parameters_set(
       result.reason = error.what();
       return result;
     }
+  }
+  if (adm_changed) {
+    control_->set_admittance_config(next_adm);
   }
   if (next_wrench_param.has_value()) {
     wrench_estimation_param_ = *next_wrench_param;
@@ -462,6 +552,14 @@ void DriverNode::on_gripper_cmd(const piper_x_interfaces::msg::GripperCommand::S
   }
 }
 
+void DriverNode::on_external_wrench(const geometry_msgs::msg::WrenchStamped::SharedPtr msg) {
+  const Vec6 w{{
+    msg->wrench.force.x, msg->wrench.force.y, msg->wrench.force.z,
+    msg->wrench.torque.x, msg->wrench.torque.y, msg->wrench.torque.z,
+  }};
+  control_->update_external_wrench(w, msg->header.frame_id, steady_now());
+}
+
 Feedback DriverNode::calibration_feedback(std::optional<Feedback> sample) {
   if (power_request_.has_value() || teaching_active_) {
     throw std::invalid_argument(
@@ -533,6 +631,47 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   out += "\"mode\": \""; out += json_escape(control_->mode); out += "\", ";
   out += "\"mit_ready\": "; out += ((control_->mode == "mit" && control_->mit_ready) ? "true" : "false"); out += ", ";
   out += "\"cartesian_mit_active\": "; out += (cart_mit_live ? "true" : "false"); out += ", ";
+  out += "\"admittance_enabled\": "; out += (control_->admittance_config.enabled ? "true" : "false"); out += ", ";
+  {
+    const auto & ac = control_->admittance_config;
+    const auto & adm = control_->admittance();
+    const auto & ext = control_->external_wrench();
+    const double age_s = ctrl_now - ext.received_at;
+    const bool wrench_fresh =
+      ext.valid && (ac.wrench_timeout_s <= 0.0 || (age_s >= 0.0 && age_s <= ac.wrench_timeout_s));
+    const auto & rp = adm.ref_position();
+    const auto & ef = adm.filtered_ext_force();
+    const auto & et = adm.filtered_ext_torque();
+    out += "\"admittance\": {\"enabled\": "; out += (ac.enabled ? "true" : "false");
+    for (const auto & spec : kAdmParamSpecs) {
+      out += ", \""; out += (spec.name + 11); out += "\": ";
+      out += json_number(ac.*(spec.field));
+    }
+    out += ", \"vel_ff_cutoff_pos_hz\": "; out += json_number(adm.vel_ff_cutoff_pos_hz());
+    out += ", \"vel_ff_cutoff_rot_hz\": "; out += json_number(adm.vel_ff_cutoff_rot_hz());
+    out += ", \"damping_pos_eff\": "; out += json_number(adm.applied_damping_pos());
+    out += ", \"damping_rot_eff\": "; out += json_number(adm.applied_damping_rot());
+    out += ", \"m_eff_kg\": "; out += json_number(adm.effective_mass_kg());
+    out += ", \"i_eff_kgm2\": "; out += json_number(adm.effective_inertia_kgm2());
+    out += ", \"initialized\": "; out += (adm.initialized() ? "true" : "false");
+    out += ", \"wrench_fresh\": "; out += (wrench_fresh ? "true" : "false");
+    out += ", \"ref_position\": ";
+    if (adm.initialized()) {
+      append_json_vec3(out, Vec3{{rp.x(), rp.y(), rp.z()}});
+    } else {
+      out += "null";
+    }
+    out += ", \"ext_force\": "; append_json_vec3(out, Vec3{{ef.x(), ef.y(), ef.z()}});
+    out += ", \"ext_torque\": "; append_json_vec3(out, Vec3{{et.x(), et.y(), et.z()}});
+    out += ", \"wrench_frame\": \""; out += (ext.valid ? wrench_frame_name(ext.frame) : ""); out += "\"";
+    out += ", \"raw_wrench\": ";
+    if (wrench_fresh) {
+      append_json_vec6(out, ext.wrench);
+    } else {
+      out += "null";
+    }
+    out += "}, ";
+  }
   out += "\"mit_target\": ";
   if (mit_target_live) append_json_vec6(out, control_->mit_target->position); else out += "null";
   out += ", \"joint_lower\": "; append_json_vec6(out, SLIDER_LOWER);

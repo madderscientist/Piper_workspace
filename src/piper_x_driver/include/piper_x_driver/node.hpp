@@ -88,6 +88,7 @@ private:
   void on_mit_cmd(const piper_x_interfaces::msg::MitCommand::SharedPtr msg);
   void on_cartesian_mit_cmd(const piper_x_interfaces::msg::CartesianMitCommand::SharedPtr msg);
   void on_gripper_cmd(const piper_x_interfaces::msg::GripperCommand::SharedPtr msg);
+  void on_external_wrench(const geometry_msgs::msg::WrenchStamped::SharedPtr msg);
 
   void handle_enable(
     const std::shared_ptr<rmw_request_id_t> request_header,
@@ -162,6 +163,7 @@ private:
   rclcpp::Subscription<piper_x_interfaces::msg::MitCommand>::SharedPtr mit_sub_;
   rclcpp::Subscription<piper_x_interfaces::msg::CartesianMitCommand>::SharedPtr cartesian_mit_sub_;
   rclcpp::Subscription<piper_x_interfaces::msg::GripperCommand>::SharedPtr gripper_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr external_wrench_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr teaching_sub_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr teaching_start_client_;
   rclcpp::TimerBase::SharedPtr main_timer_;

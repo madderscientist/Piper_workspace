@@ -552,6 +552,259 @@ TEST(PiperXDriverCppTest, ControllerAdaptiveStiffnessStictionGripperAndWrenchLaw
   EXPECT_DOUBLE_EQ(ctrl.adaptive_stiffness_scale_applied, 2.0);
 }
 
+TEST(PiperXDriverCppTest, CartesianDecoupledDampingAndAdmittance) {
+  MockArm arm("can0");
+  arm.pos_ = {{0.2, 0.9, -1.1, 0.3, -0.5, 0.4, 0.0}};
+  arm.status_.ctrl_mode = 1;
+  arm.status_.mode_feedback = 6;
+  double now = 1.0;
+
+  const Vec6 base_kp{{17.0, 16.0, 15.0, 4.0, 3.0, 3.0}};
+  const Vec6 base_kd{{6.0, 6.0, 3.0, 0.6, 0.4, 0.1}};
+  Controller ctrl(
+    arm, [&] { return now; }, std::nullopt, 0.0, std::nullopt, 0.0, std::nullopt,
+    0.05, 0.02, 5.0, 0.0, 0.08, 3.0, 0.0, base_kp, base_kd);
+  ctrl.start_mit();
+
+  const Vec6 q_now{{arm.pos_[0], arm.pos_[1], arm.pos_[2], arm.pos_[3], arm.pos_[4], arm.pos_[5]}};
+  const Vec3 tool_off{{0.0, 0.0, 0.14}};
+  const FkResult fk0 = fast_fk(q_now, tool_off);
+  Eigen::Matrix3d r0;
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      r0(r, c) = fk0.rots[5][r][c];
+    }
+  }
+  const Eigen::Quaterniond q0(r0);
+
+  // 1. 阶段 1：纯任务空间平动速度（omega=0）下，200 Hz 任务空间阻尼严格各向同性且零平转耦合
+  Eigen::Matrix<double, 6, 6> j_mat;
+  for (int i = 0; i < 6; ++i) {
+    const Eigen::Vector3d z_i(fk0.axes[i][0], fk0.axes[i][1], fk0.axes[i][2]);
+    const Eigen::Vector3d r_i(
+      fk0.centers[6][0] - fk0.origins[i][0],
+      fk0.centers[6][1] - fk0.origins[i][1],
+      fk0.centers[6][2] - fk0.origins[i][2]);
+    j_mat.block<3, 1>(0, i) = z_i.cross(r_i);
+    j_mat.block<3, 1>(3, i) = z_i;
+  }
+  Eigen::Matrix<double, 6, 1> twist_pure_lin;
+  twist_pure_lin << 0.12, -0.09, 0.05, 0.0, 0.0, 0.0;
+  const Eigen::Matrix<double, 6, 1> dq_pure_lin = j_mat.fullPivLu().solve(twist_pure_lin);
+  for (int i = 0; i < 6; ++i) {
+    arm.vel_[i] = dq_pure_lin(i);
+  }
+  CartesianMitTarget hold_cmd;
+  hold_cmd.position = fk0.centers[6];
+  hold_cmd.quat_wxyz = {{q0.w(), q0.x(), q0.y(), q0.z()}};
+  hold_cmd.tool_offset = tool_off;
+  hold_cmd.kp = {{600.0, 600.0, 600.0, 20.0, 20.0, 20.0}};
+  ctrl.cartesian_mit(hold_cmd);
+  ctrl.watchdog(false);
+  ASSERT_TRUE(arm.mit_out_.has_value());
+
+  Eigen::Matrix<double, 6, 1> tau_realized;
+  for (int i = 0; i < 6; ++i) {
+    tau_realized(i) =
+      arm.mit_out_->kp[i] * (arm.mit_out_->position[i] - q_now[i]) + arm.mit_out_->torque[i];
+  }
+  const Eigen::Matrix<double, 6, 1> wrench_damp =
+    j_mat.transpose().fullPivLu().solve(-tau_realized);
+  const Eigen::Vector3d f_damp = wrench_damp.head<3>();
+  const Eigen::Vector3d tau_rot_damp = wrench_damp.tail<3>();
+  const Eigen::Vector3d v_dir = twist_pure_lin.head<3>().normalized();
+  EXPECT_GT(f_damp.dot(v_dir), 0.5);                   // 产生正无源阻尼力对抗末端平动速度
+  EXPECT_NEAR(tau_rot_damp.norm(), 0.0, 1e-6);         // 纯平动不产生任何寄生力矩（零耦合）
+
+  // 反向核验：纯转动速度（v=0）不产生任何寄生平动力
+  Eigen::Matrix<double, 6, 1> twist_pure_rot;
+  twist_pure_rot << 0.0, 0.0, 0.0, 0.2, -0.15, 0.1;
+  const Eigen::Matrix<double, 6, 1> dq_pure_rot = j_mat.fullPivLu().solve(twist_pure_rot);
+  for (int i = 0; i < 6; ++i) {
+    arm.vel_[i] = dq_pure_rot(i);
+  }
+  ctrl.cartesian_mit(hold_cmd);
+  ctrl.watchdog(false);
+  ASSERT_TRUE(arm.mit_out_.has_value());
+  for (int i = 0; i < 6; ++i) {
+    tau_realized(i) =
+      arm.mit_out_->kp[i] * (arm.mit_out_->position[i] - q_now[i]) + arm.mit_out_->torque[i];
+  }
+  const Eigen::Matrix<double, 6, 1> wrench_rot =
+    j_mat.transpose().fullPivLu().solve(-tau_realized);
+  EXPECT_NEAR(wrench_rot.head<3>().norm(), 0.0, 1e-6);
+  EXPECT_GT(wrench_rot.tail<3>().dot(twist_pure_rot.tail<3>().normalized()), 0.05);
+  arm.vel_ = Vec6{};
+
+  // 2. 阶段 2：开启 200 Hz 外环各向同性解耦导纳
+  CartesianAdmittanceConfig adm;
+  adm.enabled = true;
+  adm.mass_kg = 2.0;
+  adm.inertia_kgm2 = 0.06;
+  adm.damping_ratio = 0.95;
+  adm.wrench_lpf_hz = 0.0;
+  adm.force_deadzone_n = 0.0;
+  adm.torque_deadzone_nm = 0.0;
+  adm.wrench_timeout_s = 0.1;
+  ctrl.set_admittance_config(adm);
+
+  // 2a. 自由空间斜向阶跃：参考轨迹严格沿目标直线推进，且姿态零漂移
+  CartesianMitTarget step_cmd = hold_cmd;
+  const Eigen::Vector3d delta_p(0.03, -0.02, 0.04);
+  step_cmd.position = {{
+    fk0.centers[6][0] + delta_p.x(),
+    fk0.centers[6][1] + delta_p.y(),
+    fk0.centers[6][2] + delta_p.z(),
+  }};
+  for (int k = 0; k < 20; ++k) {
+    now += 0.005;
+    ctrl.cartesian_mit(step_cmd);
+    ctrl.watchdog(false);
+  }
+  const Eigen::Vector3d p0(fk0.centers[6][0], fk0.centers[6][1], fk0.centers[6][2]);
+  const Eigen::Vector3d disp = ctrl.admittance().ref_position() - p0;
+  EXPECT_GT(disp.norm(), 0.005);
+  EXPECT_NEAR(disp.cross(delta_p.normalized()).norm(), 0.0, 1e-9);
+  EXPECT_NEAR((ctrl.admittance().ref_rotation() * r0.transpose() - Eigen::Matrix3d::Identity()).norm(), 0.0, 1e-9);
+
+  // 2b. link6 系外力作用在 tool_offset 上（M_L6 = tool_off x F_L6）：力矩搬移后尖端净力矩为 0，仅沿力方向顺应
+  ctrl.reset_admittance();
+  const Eigen::Vector3d f_l6(3.0, -4.0, 2.0);
+  const Eigen::Vector3d r_off(tool_off[0], tool_off[1], tool_off[2]);
+  const Eigen::Vector3d m_l6 = r_off.cross(f_l6);
+  const Vec6 ext_l6{{f_l6.x(), f_l6.y(), f_l6.z(), m_l6.x(), m_l6.y(), m_l6.z()}};
+  const Eigen::Vector3d f_base_dir = (r0 * f_l6).normalized();
+  for (int k = 0; k < 20; ++k) {
+    now += 0.005;
+    ctrl.update_external_wrench(ext_l6, "link6", now);
+    ctrl.cartesian_mit(hold_cmd);
+    ctrl.watchdog(false);
+  }
+  const Eigen::Vector3d yield_disp = ctrl.admittance().ref_position() - p0;
+  EXPECT_GT(yield_disp.dot(f_base_dir), 0.002);
+  EXPECT_NEAR(yield_disp.cross(f_base_dir).norm(), 0.0, 1e-9);
+  EXPECT_NEAR(ctrl.admittance().ref_angular_velocity().norm(), 0.0, 1e-9);
+
+  // 2c. 力传感器超时后，外力自动清零安全退化
+  now += 0.25;
+  ctrl.cartesian_mit(hold_cmd);
+  ctrl.watchdog(false);
+  EXPECT_NEAR(ctrl.admittance().filtered_ext_force().norm(), 0.0, 1e-9);
+
+  // 2d. 默认临界阻尼 ζ=1.0 与延迟自适应二阶速度前馈：
+  //     (i) 延迟增大（wrench_lpf_hz 降低）或内环刚度降低时自动下调截止频率
+  //     (ii) 二阶低通平稳跟踪低频 v_ref 且单步高频响应显著衰减；vel_ff_lpf_hz < 0 可关闭
+  CartesianAdmittanceConfig def_cfg;
+  EXPECT_DOUBLE_EQ(def_cfg.damping_ratio, 1.0);
+  EXPECT_DOUBLE_EQ(def_cfg.vel_ff_lpf_hz, 0.0);
+  const double fc_25 = auto_vel_ff_cutoff_hz(25.0, 800.0, 1.5);
+  const double fc_8 = auto_vel_ff_cutoff_hz(8.0, 800.0, 1.5);
+  const double fc_low_kp = auto_vel_ff_cutoff_hz(25.0, 150.0, 1.5);
+  EXPECT_GT(fc_25, 2.0);
+  EXPECT_LT(fc_25, 3.5);
+  EXPECT_LT(fc_8, fc_25);
+  EXPECT_LT(fc_low_kp, fc_25);
+
+  adm.damping_ratio = 1.0;
+  adm.vel_ff_lpf_hz = 0.0;  // 自动延迟推导
+  adm.wrench_lpf_hz = 25.0;
+  ctrl.set_admittance_config(adm);
+  ctrl.reset_admittance();
+  now += 0.005;
+  ctrl.cartesian_mit(step_cmd);
+  ctrl.watchdog(false);
+  // 二阶低通对第一步冲击速度有显著抑制（遠小于 v_ref），且自动截止频率已生效
+  EXPECT_GT(ctrl.admittance().vel_ff_cutoff_pos_hz(), 2.0);
+  EXPECT_LT(ctrl.admittance().ff_linear_velocity().norm(),
+    0.15 * ctrl.admittance().ref_linear_velocity().norm());
+
+  for (int k = 0; k < 25; ++k) {
+    now += 0.005;
+    ctrl.cartesian_mit(step_cmd);
+    ctrl.watchdog(false);
+  }
+  // 低频运动下 v_ff 与 v_ref 同向且显著跟踪
+  EXPECT_GT(
+    ctrl.admittance().ff_linear_velocity().dot(delta_p.normalized()),
+    0.25 * ctrl.admittance().ref_linear_velocity().dot(delta_p.normalized()));
+
+  // vel_ff_lpf_hz < 0 时在线关闭平滑无扰衰减归零（不产生单拍力矩阶跃）
+  const double v_ff_before_off = ctrl.admittance().ff_linear_velocity().norm();
+  ASSERT_GT(v_ff_before_off, 1e-3);
+  adm.vel_ff_lpf_hz = -1.0;
+  ctrl.set_admittance_config(adm);
+  now += 0.005;
+  ctrl.cartesian_mit(step_cmd);
+  ctrl.watchdog(false);
+  EXPECT_DOUBLE_EQ(ctrl.admittance().vel_ff_cutoff_pos_hz(), 0.0);
+  EXPECT_GT(ctrl.admittance().ff_linear_velocity().norm(), 0.5 * v_ff_before_off);
+  EXPECT_LT(ctrl.admittance().ff_linear_velocity().norm(), v_ff_before_off);
+  for (int k = 0; k < 80; ++k) {
+    now += 0.005;
+    ctrl.cartesian_mit(step_cmd);
+    ctrl.watchdog(false);
+  }
+  EXPECT_NEAR(ctrl.admittance().ff_linear_velocity().norm(), 0.0, 1e-6);
+
+  // 2e. 防 windup 钳位同步裁剪前馈向外分量 + 改 tool_offset 重置旧力矩滤波 + 大步长 50 ms 全隐式稳定
+  adm.vel_ff_lpf_hz = 0.0;
+  adm.max_pos_lag_m = 0.015;
+  ctrl.set_admittance_config(adm);
+  ctrl.reset_admittance();
+  CartesianMitTarget far_cmd = step_cmd;
+  far_cmd.position = {{p0[0] + 0.15, p0[1], p0[2]}};
+  for (int k = 0; k < 60; ++k) {
+    now += 0.005;
+    ctrl.cartesian_mit(far_cmd);
+    ctrl.watchdog(false);
+  }
+  const Eigen::Vector3d clamp_dir =
+    (ctrl.admittance().ref_position() - Eigen::Map<const Eigen::Vector3d>(p0.data())).normalized();
+  EXPECT_LE(ctrl.admittance().ff_linear_velocity().dot(clamp_dir), 1e-12);
+
+  // tool_offset 变更时同步重置旧作用点滤波力矩（不再残留旧力臂产生的力矩）
+  CartesianMitTarget offset_cmd = hold_cmd;
+  offset_cmd.tool_offset = {{0.0, 0.0, 0.20}};
+  ctrl.update_external_wrench(Vec6{{10.0, 0.0, 0.0, 0.0, 0.0, 0.0}}, "link6", now);
+  now += 0.005;
+  ctrl.cartesian_mit(offset_cmd);
+  ctrl.watchdog(false);
+  ASSERT_GT(ctrl.admittance().filtered_ext_torque().norm(), 1.5);
+  offset_cmd.tool_offset = {{0.0, 0.0, 0.0}};
+  now += 0.005;
+  ctrl.cartesian_mit(offset_cmd);
+  ctrl.watchdog(false);
+  EXPECT_NEAR(ctrl.admittance().filtered_ext_torque().norm(), 0.0, 1e-9);
+
+  // 极端大步长 dt=50 ms、小惯量 I=0.005、高转动刚度 K=100 下全隐式后向欧拉无发散
+  CartesianAdmittanceConfig stiff_cfg;
+  stiff_cfg.enabled = true;
+  stiff_cfg.inertia_kgm2 = 0.005;
+  stiff_cfg.damping_ratio = 1.0;
+  stiff_cfg.max_rot_lag_rad = 0.0;
+  stiff_cfg.max_omega_radps = 0.0;
+  CartesianAdmittance stiff_adm;
+  CartesianMitTarget rot_step = hold_cmd;
+  rot_step.kp = {{0.0, 0.0, 0.0, 100.0, 100.0, 100.0}};
+  const Eigen::Matrix3d r_init = Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d r_goal =
+    Eigen::AngleAxisd(0.25, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  const Eigen::Quaterniond q_goal(r_goal);
+  rot_step.quat_wxyz = {{q_goal.w(), q_goal.x(), q_goal.y(), q_goal.z()}};
+  ExternalWrenchSample no_wrench;
+  double t_sim = 1.0;
+  stiff_adm.step(rot_step, Eigen::Vector3d::Zero(), r_init, no_wrench, stiff_cfg, t_sim);
+  double prev_err = rotation_error_vec(r_goal, stiff_adm.ref_rotation()).norm();
+  for (int k = 0; k < 15; ++k) {
+    t_sim += 0.05;
+    stiff_adm.step(rot_step, Eigen::Vector3d::Zero(), r_init, no_wrench, stiff_cfg, t_sim);
+    const double err = rotation_error_vec(r_goal, stiff_adm.ref_rotation()).norm();
+    EXPECT_LE(err, prev_err + 1e-9);
+    prev_err = err;
+  }
+  EXPECT_LT(prev_err, 0.05);
+}
+
 TEST(PiperXDriverCppTest, EffectorCalibrationSafetyGatesAndConfigureProtocol) {
   if (!rclcpp::ok()) {
     rclcpp::init(0, nullptr);

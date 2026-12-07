@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include "piper_x_driver/admittance.hpp"
 #include "piper_x_driver/can_protocol.hpp"
 #include "piper_x_driver/configuration.hpp"
 #include "piper_x_driver/friction.hpp"
@@ -121,6 +122,11 @@ public:
   void cartesian_mit(const CartesianMitTarget & command);
   void release_mit();
   void gripper(double width, double effort);
+  void update_external_wrench(  const Vec6 & wrench, std::string_view frame_id, double now_s) noexcept;
+  void set_admittance_config(const CartesianAdmittanceConfig & cfg) noexcept;
+  void reset_admittance() noexcept { admittance_.reset(); }
+  const CartesianAdmittance & admittance() const noexcept { return admittance_; }
+  const ExternalWrenchSample & external_wrench() const noexcept { return external_wrench_; }
 
   void reconfigure(const ControllerReconfigureArgs & args);
   void reset_wrench_estimation();
@@ -168,6 +174,7 @@ public:
   Vec6 inertia_torque{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 external_torque{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 end_wrench{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  CartesianAdmittanceConfig admittance_config;
   double gripper_friction{0.0};
   std::string hold_reason;
 
@@ -187,7 +194,7 @@ private:
   Vec6 update_target_velocity(const Vec6 & target_position, double elapsed);
   MitTarget gravity_command(const Feedback & sample) const;
   MitTarget compute_cartesian_mit(
-    const CartesianMitTarget & cart, const Feedback & sample) const;
+    const CartesianMitTarget & cart, const Feedback & sample);
   void update_wrench_estimate(
     const MitTarget & command,
     const Feedback & sample,
@@ -208,6 +215,8 @@ private:
   std::optional<MitTarget> last_mit_command_;
   std::optional<Vec6> prev_velocity_;
   std::optional<double> vel_updated_;
+  CartesianAdmittance admittance_;
+  ExternalWrenchSample external_wrench_;
   bool gripper_assist_active_{false};
   std::optional<double> gripper_received_;
   mutable std::optional<Vec6> cached_auto_kd_kp_;

@@ -330,3 +330,134 @@ def test_inverse_kinematics_matrix_rpy_and_calibrated_offsets():
     T_cal = gm.forward_kinematics(q_true, tool_offset_m=tool_off)
     q_cal = gm.inverse_kinematics(T_cal, q_seed, tool_offset_m=tool_off)
     assert gm.forward_kinematics(q_cal, tool_offset_m=tool_off) == pytest.approx(T_cal, abs=1e-4)
+
+
+def test_builtin_driver_web_core_and_http_api(fleet_path):
+    import json
+    import threading
+    import time
+    from urllib.request import Request, urlopen
+
+    from piper_x_driver.web import DriverWebCore, _arm_status_to_dict, create_http_server
+    from piper_x_interfaces.msg import ArmStatus
+
+    arm_msg = ArmStatus()
+    arm_msg.ctrl_mode = 1
+    arm_msg.mode_feedback = 6
+    arm_msg.err_code = 0
+    arm_msg.motor_enabled = [True] * 6
+    arm_msg.motor_enable_valid = [True] * 6
+    arm_msg.gripper_enabled = True
+    arm_msg.gripper_valid = True
+    parsed_status = _arm_status_to_dict(arm_msg)
+    assert parsed_status['err_code'] == 0
+    assert parsed_status['enabled'] == [True] * 6
+    assert parsed_status['gripper_enabled'] is True
+
+    fleet = FleetConfig(fleet_path)
+    recorded_params: list[tuple[str, dict[str, Any]]] = []
+
+    published_targets = []
+
+    class FakeBackend:
+        def set_admittance_parameters(self, arm_id, updates):
+            recorded_params.append((arm_id, dict(updates)))
+            return True, f'Updated {len(updates)}'
+
+        def publish_target(self, arm_id, cmd):
+            published_targets.append((arm_id, cmd.position, cmd.kp))
+
+        def set_enable(self, arm_id, enabled):
+            return True, f'{arm_id}:{enabled}'
+
+        def set_mode(self, arm_id, mode):
+            return True, f'{arm_id}:{mode}'
+
+        def tare(self, arm_id, clear=False):
+            return True, f'tare:{clear}'
+
+        def send_gripper(self, arm_id, width_m, effort):
+            return None
+
+    core = DriverWebCore(fleet, backend=FakeBackend())
+    assert core.default_arm_id == 'arm_3'
+    t0 = time.monotonic()
+    core.update_joints('arm_4', [0.0, 1.0, -1.2, 0.1, 0.2, 0.0, 0.02], now=t0)
+    core.update_control_state_raw('arm_4', json.dumps({
+        'mode': 'mit',
+        'mit_ready': True,
+        'admittance': {
+            'enabled': False, 'mass_kg': 2.0, 'inertia_kgm2': 0.06,
+            'wrench_fresh': True, 'wrench_frame': 'link6',
+            'raw_wrench': [1.0, -2.0, 3.0, 0.01, -0.02, 0.03],
+        },
+    }), now=t0)
+
+    srv = create_http_server(core, host='127.0.0.1', port=0)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f'http://127.0.0.1:{port}'
+        with urlopen(f'{base}/') as resp:
+            assert resp.status == 200 and 'PiPER-X' in resp.read().decode('utf-8')
+
+        def post(path, payload):
+            req = Request(
+                f'{base}{path}',
+                data=json.dumps(payload).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urlopen(req) as r:
+                return r.status, json.loads(r.read().decode('utf-8'))
+
+        st, res = post('/api/arm/arm_4/admittance', {
+            'admittance_enabled': True,
+            'admittance_mass_kg': 3.5,
+            'admittance_damping_ratio': 1.0,
+            'admittance_vel_ff_lpf_hz': 0.0,
+            'admittance_min_damping_pos': 25.0,
+        })
+        assert st == 200 and res['ok'] is True
+        assert recorded_params[-1] == ('arm_4', {
+            'admittance_enabled': True,
+            'admittance_mass_kg': 3.5,
+            'admittance_damping_ratio': 1.0,
+            'admittance_vel_ff_lpf_hz': 0.0,
+            'admittance_min_damping_pos': 25.0,
+        })
+
+        # Lock current pose, then apply relative +20 mm X jog and custom spring kp
+        st, locked = post('/api/arm/arm_4/target', {
+            'lock_current': True,
+            'kp': [300, 300, 300, 10, 10, 10],
+            'tool_offset_mm': [0, 0, 220],
+        })
+        assert st == 200 and locked['active'] is True
+        st, jogged = post('/api/arm/arm_4/target', {'delta_mm': [20.0, 0.0, 0.0]})
+        assert st == 200
+        assert jogged['position_mm'][0] == pytest.approx(locked['position_mm'][0] + 20.0, abs=1e-6)
+        assert len(core.active_commands()) == 1
+        assert len(published_targets) == 2  # immediate publish on lock + jog
+
+        with urlopen(f'{base}/api/state?arm=arm_4') as resp:
+            snap = json.loads(resp.read().decode('utf-8'))
+        assert snap['arm']['tracking']['norm_mm'] == pytest.approx(20.0, abs=1e-3)
+        assert snap['arm']['paxini']['fresh'] is True
+        assert snap['arm']['paxini']['wrench'] == [1.0, -2.0, 3.0, 0.01, -0.02, 0.03]
+
+        seq = snap['arm']['history_seq']
+        core.update_joints('arm_4', [0.0, 1.0, -1.2, 0.1, 0.2, 0.0, 0.02], now=t0 + 0.1)
+        with urlopen(f'{base}/api/state?arm=arm_4&since={seq}') as resp:
+            delta_snap = json.loads(resp.read().decode('utf-8'))
+        assert 'history' not in delta_snap['arm']
+        assert delta_snap['arm']['history_reset'] is False
+        assert len(delta_snap['arm']['history_delta']) == 1
+
+        st, stopped = post('/api/arm/arm_4/stop', {})
+        assert st == 200 and stopped['active'] is False
+        assert core.active_commands() == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
