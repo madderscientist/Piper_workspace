@@ -74,6 +74,29 @@ std::string format_round(double v, int decimals) {
   return s;
 }
 
+template <size_t N>
+void append_json_array(std::ostringstream & oss, const std::array<double, N> & arr, int decimals = 6) {
+  oss << '[';
+  for (size_t i = 0; i < N; ++i) {
+    if (i > 0) oss << ", ";
+    oss << format_round(arr[i], decimals);
+  }
+  oss << ']';
+}
+
+template <size_t N>
+std::array<double, N> declare_array_param(
+  rclcpp::Node & node, const std::string & name, const std::array<double, N> & def)
+{
+  const auto vec = node.declare_parameter<std::vector<double>>(
+    name, std::vector<double>(def.begin(), def.end()));
+  std::array<double, N> out = def;
+  if (vec.size() == N) {
+    std::copy(vec.begin(), vec.end(), out.begin());
+  }
+  return out;
+}
+
 }  // namespace
 
 double PaxiniDriverNode::steady_now() noexcept {
@@ -99,6 +122,23 @@ PaxiniDriverNode::PaxiniDriverNode(
   device_id_ = static_cast<int>(declare_parameter<int64_t>("device_id", DEFAULT_DEVICE_ID));
   model_ = trim_upper(declare_parameter<std::string>("model", "PX6D-75A"));
   frame_id_ = declare_parameter<std::string>("frame_id", "wrench_sensor");
+  output_frame_ = trim_lower(declare_parameter<std::string>("output_frame", "link6"));
+  if (output_frame_ == "link6") {
+    output_frame_kind_ = OutputFrame::Link6;
+  } else if (output_frame_ == "base_link") {
+    output_frame_kind_ = OutputFrame::BaseLink;
+  } else if (output_frame_ == "sensor") {
+    output_frame_kind_ = OutputFrame::Sensor;
+  } else {
+    throw std::invalid_argument(
+      "Unsupported output_frame '" + output_frame_ + "'; expected link6, base_link, or sensor");
+  }
+  sensor_offset_m_ = declare_array_param<3>(*this, "sensor_offset_m", {0.0, 0.0, 0.0315});
+  reference_offset_m_ = declare_array_param<3>(*this, "reference_offset_m", {0.0, 0.0, 0.0});
+  payload_default_com_m_ = declare_array_param<3>(*this, "payload_default_com_m", {0.0, 0.0, 0.0});
+  wrench_msg_.header.frame_id =
+    (output_frame_kind_ == OutputFrame::Sensor) ? frame_id_ : output_frame_;
+  raw_wrench_msg_.header.frame_id = frame_id_;
   const std::string wrench_topic =
     declare_parameter<std::string>("wrench_topic", "wrench_stamped");
   const std::string raw_wrench_topic =
@@ -119,17 +159,9 @@ PaxiniDriverNode::PaxiniDriverNode(
   const int filter_window = static_cast<int>(declare_parameter<int64_t>("filter_window", 5));
   const double filter_alpha = declare_parameter<double>("filter_alpha", 0.2);
 
-  const auto tare_vec =
-    declare_parameter<std::vector<double>>("tare_offset", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
-  if (tare_vec.size() == 6) {
-    std::copy(tare_vec.begin(), tare_vec.end(), tare_offset_.begin());
-  }
+  tare_offset_ = declare_array_param<6>(*this, "tare_offset", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
   tool_mass_kg_ = declare_parameter<double>("tool_mass_kg", 0.0);
-  const auto com_vec =
-    declare_parameter<std::vector<double>>("tool_com_m", {0.0, 0.0, 0.0});
-  if (com_vec.size() == 3) {
-    std::copy(com_vec.begin(), com_vec.end(), tool_com_m_.begin());
-  }
+  tool_com_m_ = declare_array_param<3>(*this, "tool_com_m", {0.0, 0.0, 0.0});
 
   try {
     // 若启动参数未覆盖标定值，则从标定文件读取零偏、工具质量/质心及拟合质量摘要
@@ -215,6 +247,8 @@ PaxiniDriverNode::PaxiniDriverNode(
   register_trigger("read_once", &PaxiniDriverNode::request_single_frame);
   register_trigger("get_version", &PaxiniDriverNode::request_version);
   register_trigger("reload_config", &PaxiniDriverNode::reload_config);
+  register_trigger("tare", &PaxiniDriverNode::tare_payload);
+  register_trigger("clear_tare", &PaxiniDriverNode::clear_tare);
 
   {
     std::lock_guard<std::mutex> io_lock(io_mutex_);
@@ -303,10 +337,12 @@ void PaxiniDriverNode::on_joints(const sensor_msgs::msg::JointState & msg) {
     }
     pos6[j] = v;
   }
-  // 在 200 Hz 关节反馈回调中预计算单位重力方向，避免 1 kHz 力采集线程重复做正运动学三角函数运算
-  const auto g_dir = gravity_unit_in_sensor(pos6);
+  // 在 200 Hz 关节反馈回调中预计算旋转矩阵与单位重力方向，避免 1 kHz 力采集线程重复做 FK
+  const auto rot = sensor_rotation_in_base(pos6);
+  const std::array<double, 3> g_dir{-rot[2][0], -rot[2][1], -rot[2][2]};
   std::lock_guard<std::mutex> lock(state_mutex_);
   latest_joint_positions_ = pos6;
+  latest_sensor_rot_ = rot;
   latest_gravity_dir_ = g_dir;
 }
 
@@ -606,9 +642,21 @@ void PaxiniDriverNode::process_event(const ProtocolEvent & ev, double now_sec) {
       stream_gap_reported_ = false;
       last_error_.clear();
       raw_to_pub = raw;
-      const WrenchSample compensated = compensate_wrench_with_gravity_dir(
+      const WrenchSample bare_comp = compensate_wrench_with_gravity_dir(
         raw, tare_offset_, latest_gravity_dir_, tool_mass_kg_, tool_com_m_);
-      const WrenchSample filtered = filter_.apply(compensated);
+      latest_bare_compensated_ = bare_comp;
+      const WrenchSample net_sensor =
+        (payload_mass_kg_ == 0.0 && all_zero_6(runtime_tare_offset_))
+        ? bare_comp
+        : compensate_wrench_with_gravity_dir(
+            bare_comp, runtime_tare_offset_, latest_gravity_dir_, payload_mass_kg_, payload_com_m_);
+      WrenchSample transformed = (output_frame_kind_ == OutputFrame::Sensor)
+        ? net_sensor
+        : transform_wrench_reference(net_sensor, sensor_offset_m_, reference_offset_m_);
+      if (output_frame_kind_ == OutputFrame::BaseLink && latest_sensor_rot_.has_value()) {
+        transformed = rotate_wrench(transformed, *latest_sensor_rot_);
+      }
+      const WrenchSample filtered = filter_.apply(transformed);
       latest_wrench_ = filtered;
       overload_warning_ = raw.exceeds_overload_alarm(model_);
       ++sample_count_;
@@ -630,20 +678,15 @@ void PaxiniDriverNode::process_event(const ProtocolEvent & ev, double now_sec) {
 }
 
 void PaxiniDriverNode::publish_wrench(const WrenchSample & sample, bool raw) {
-  geometry_msgs::msg::WrenchStamped msg;
+  auto & msg = raw ? raw_wrench_msg_ : wrench_msg_;
   msg.header.stamp = get_clock()->now();
-  msg.header.frame_id = frame_id_;
   msg.wrench.force.x = sample.fx;
   msg.wrench.force.y = sample.fy;
   msg.wrench.force.z = sample.fz;
   msg.wrench.torque.x = sample.mx;
   msg.wrench.torque.y = sample.my;
   msg.wrench.torque.z = sample.mz;
-  if (raw) {
-    raw_wrench_pub_->publish(msg);
-  } else {
-    wrench_pub_->publish(msg);
-  }
+  (raw ? raw_wrench_pub_ : wrench_pub_)->publish(msg);
 }
 
 std::string PaxiniDriverNode::status_json() {
@@ -658,7 +701,12 @@ std::string PaxiniDriverNode::status_json() {
   oss << "\"device_id\": " << device_id_ << ", ";
   oss << "\"model\": \"" << json_escape(model_) << "\", ";
   oss << "\"frame_id\": \"" << json_escape(frame_id_) << "\", ";
-  oss << "\"acquisition_mode\": \"" << json_escape(acquisition_mode_) << "\", ";
+  oss << "\"output_frame\": \"" << json_escape(output_frame_) << "\", ";
+  oss << "\"sensor_offset_m\": ";
+  append_json_array(oss, sensor_offset_m_);
+  oss << ", \"reference_offset_m\": ";
+  append_json_array(oss, reference_offset_m_);
+  oss << ", \"acquisition_mode\": \"" << json_escape(acquisition_mode_) << "\", ";
   oss << "\"frequency_hz\": " << frequency_hz_.load() << ", ";
   oss << "\"poll_rate_hz\": " << format_round(poll_rate_hz_, 2) << ", ";
   oss << "\"streaming\": " << (streaming_ ? "true" : "false") << ", ";
@@ -667,36 +715,22 @@ std::string PaxiniDriverNode::status_json() {
   oss << "\"sample_count\": " << sample_count_ << ", ";
   oss << "\"overload_warning\": " << (overload_warning_ ? "true" : "false") << ", ";
   oss << "\"filter_mode\": \"" << json_escape(filter_.mode()) << "\", ";
-  oss << "\"tare_offset\": [";
-  for (size_t i = 0; i < 6; ++i) {
-    if (i > 0) oss << ", ";
-    oss << format_round(tare_offset_[i], 6);
-  }
-  oss << "], ";
-  oss << "\"tool_mass_kg\": " << format_round(tool_mass_kg_, 6) << ", ";
-  oss << "\"tool_com_m\": [";
-  for (size_t i = 0; i < 3; ++i) {
-    if (i > 0) oss << ", ";
-    oss << format_round(tool_com_m_[i], 6);
-  }
-  oss << "], ";
-  oss << "\"calibration_quality\": " << calibration_quality_json_ << ", ";
-  oss << "\"latest_wrench\": ";
+  oss << "\"tare_offset\": ";
+  append_json_array(oss, tare_offset_);
+  oss << ", \"tool_mass_kg\": " << format_round(tool_mass_kg_, 6) << ", \"tool_com_m\": ";
+  append_json_array(oss, tool_com_m_);
+  oss << ", \"payload_mass_kg\": " << format_round(payload_mass_kg_, 6) << ", \"payload_com_m\": ";
+  append_json_array(oss, payload_com_m_);
+  oss << ", \"runtime_tare_offset\": ";
+  append_json_array(oss, runtime_tare_offset_);
+  oss << ", \"calibration_quality\": " << calibration_quality_json_ << ", \"latest_wrench\": ";
   if (latest_wrench_.has_value()) {
-    const auto arr = latest_wrench_->as_array();
-    oss << "[";
-    for (size_t i = 0; i < 6; ++i) {
-      if (i > 0) oss << ", ";
-      oss << format_round(arr[i], 6);
-    }
-    oss << "]";
+    append_json_array(oss, latest_wrench_->as_array());
   } else {
     oss << "null";
   }
-  oss << ", ";
-  oss << "\"last_error\": \"" << json_escape(last_error_) << "\", ";
-  oss << "\"stream_gap\": " << (stream_gap_reported_ ? "true" : "false");
-  oss << "}";
+  oss << ", \"last_error\": \"" << json_escape(last_error_) << "\", ";
+  oss << "\"stream_gap\": " << (stream_gap_reported_ ? "true" : "false") << "}";
   return oss.str();
 }
 
@@ -751,6 +785,9 @@ std::pair<bool, std::string> PaxiniDriverNode::reload_config() {
       tare_offset_ = entry.tare_offset;
       tool_mass_kg_ = entry.tool_mass_kg;
       tool_com_m_ = entry.tool_com_m;
+      runtime_tare_offset_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+      payload_mass_kg_ = 0.0;
+      payload_com_m_ = {0.0, 0.0, 0.0};
       calibration_quality_json_ = entry.calibration_quality_json;
       filter_.reset();
       latest_wrench_.reset();
@@ -759,6 +796,45 @@ std::pair<bool, std::string> PaxiniDriverNode::reload_config() {
   } catch (const std::exception & exc) {
     return {false, exc.what()};
   }
+}
+
+std::pair<bool, std::string> PaxiniDriverNode::tare_payload() {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (!latest_bare_compensated_.has_value()) {
+    return {false, "尚未收到有效六维力样本，无法清零"};
+  }
+  std::array<double, 3> default_com_sensor{0.0, 0.0, 0.0};
+  if (!all_zero_3(payload_default_com_m_)) {
+    default_com_sensor = {
+      payload_default_com_m_[0] - sensor_offset_m_[0],
+      payload_default_com_m_[1] - sensor_offset_m_[1],
+      payload_default_com_m_[2] - sensor_offset_m_[2],
+    };
+  }
+  const PayloadTareResult est = estimate_single_pose_payload(
+    *latest_bare_compensated_, latest_gravity_dir_, default_com_sensor);
+  payload_mass_kg_ = est.payload_mass_kg;
+  payload_com_m_ = est.payload_com_m;
+  runtime_tare_offset_ = est.residual_bias;
+  filter_.reset();
+  latest_wrench_ = WrenchSample{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+  char buf[192];
+  std::snprintf(
+    buf, sizeof(buf),
+    "清零完成：估计负载 %.1f g，质心(传感器系) [%.4f, %.4f, %.4f] m",
+    payload_mass_kg_ * 1000.0,
+    payload_com_m_[0], payload_com_m_[1], payload_com_m_[2]);
+  return {true, buf};
+}
+
+std::pair<bool, std::string> PaxiniDriverNode::clear_tare() {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  runtime_tare_offset_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  payload_mass_kg_ = 0.0;
+  payload_com_m_ = {0.0, 0.0, 0.0};
+  filter_.reset();
+  return {true, "已清除运行时负载估计与清零偏置"};
 }
 
 std::pair<bool, std::string> PaxiniDriverNode::start_stream() {
@@ -845,6 +921,10 @@ void PaxiniDriverNode::on_command_msg(const std_msgs::msg::String & msg) {
     std::tie(ok, info) = request_version();
   } else if (cmd == "reload_config") {
     std::tie(ok, info) = reload_config();
+  } else if (cmd == "tare") {
+    std::tie(ok, info) = tare_payload();
+  } else if (cmd == "clear_tare") {
+    std::tie(ok, info) = clear_tare();
   } else if (cmd.rfind("set_freq:", 0) == 0) {
     try {
       const int hz = std::stoi(cmd.substr(9), nullptr, 0);
@@ -907,6 +987,16 @@ double PaxiniDriverNode::tool_mass_kg() const {
 std::array<double, 3> PaxiniDriverNode::tool_com_m() const {
   std::lock_guard<std::mutex> lock(state_mutex_);
   return tool_com_m_;
+}
+
+double PaxiniDriverNode::payload_mass_kg() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return payload_mass_kg_;
+}
+
+std::array<double, 3> PaxiniDriverNode::payload_com_m() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return payload_com_m_;
 }
 
 }  // namespace paxini_driver

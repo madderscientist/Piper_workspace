@@ -9,6 +9,19 @@ defaults:
   device_id: 127
   model: PX6D-75A
   frame_id: wrench_sensor
+  output_frame: link6
+  sensor_offset_m:
+  - 0.0
+  - 0.0
+  - 0.0315
+  reference_offset_m:
+  - 0.0
+  - 0.0
+  - 0.0
+  payload_default_com_m:
+  - 0.0
+  - 0.0
+  - 0.14
   wrench_topic: wrench_stamped
   status_topic: sensor_status
   acquisition_mode: default

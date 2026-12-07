@@ -377,4 +377,40 @@ TEST(PaxiniDriverTest, RosDriverRawCompensationReloadAndShutdown) {
   EXPECT_EQ(state->commands.back(), std::make_pair(CMD_STOP_AUTO, std::optional<int>()));
 }
 
+TEST(PaxiniDriverTest, ReferenceTransformAndSinglePosePayloadTare) {
+  // 1. Moment transport from PX6D Load Reference Plane (+31.5 mm) to link6 origin (0 mm)
+  const std::array<double, 3> sensor_off{0.0, 0.0, 0.0315};
+  const std::array<double, 3> link6_origin{0.0, 0.0, 0.0};
+  const WrenchSample at_sensor{10.0, 0.0, 0.0, 0.0, 1.185, 0.0};
+  const WrenchSample at_link6 = transform_wrench_reference(at_sensor, sensor_off, link6_origin);
+  EXPECT_DOUBLE_EQ(at_link6.fx, 10.0);
+  EXPECT_NEAR(at_link6.my, 1.500, 1e-12);
+
+  // 2. Single-pose payload gravity estimation + rotation tracking across poses
+  const std::array<double, 6> q1{0.0, 0.85, -1.35, 0.2, 0.5, 0.1};
+  const std::array<double, 6> q2{0.0, 0.85, -1.35, -0.7, -0.4, 0.8};
+  const double m_true = 0.25;
+  const std::array<double, 3> c_true{0.01, -0.015, 0.1085};
+  const auto g1 = gravity_unit_in_sensor(q1);
+  const auto g2 = gravity_unit_in_sensor(q2);
+  const auto w1 = tool_gravity_wrench(q1, m_true, c_true);
+  const auto w2 = tool_gravity_wrench(q2, m_true, c_true);
+  const WrenchSample obs1{w1[0], w1[1], w1[2], w1[3], w1[4], w1[5]};
+  const WrenchSample obs2{w2[0], w2[1], w2[2], w2[3], w2[4], w2[5]};
+
+  const PayloadTareResult est = estimate_single_pose_payload(obs1, g1, c_true);
+  EXPECT_NEAR(est.payload_mass_kg, m_true, 1e-9);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_NEAR(est.payload_com_m[i], c_true[i], 1e-9);
+  }
+  const WrenchSample zero1 = compensate_wrench_with_gravity_dir(
+    obs1, est.residual_bias, g1, est.payload_mass_kg, est.payload_com_m);
+  const WrenchSample zero2 = compensate_wrench_with_gravity_dir(
+    obs2, est.residual_bias, g2, est.payload_mass_kg, est.payload_com_m);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_NEAR(zero1.as_array()[i], 0.0, 1e-9);
+    EXPECT_NEAR(zero2.as_array()[i], 0.0, 1e-9);
+  }
+}
+
 }  // namespace paxini_driver

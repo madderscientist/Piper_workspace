@@ -95,6 +95,8 @@ public:
 
   std::pair<bool, std::string> calibrate_hardware();
   std::pair<bool, std::string> reload_config();
+  std::pair<bool, std::string> tare_payload();
+  std::pair<bool, std::string> clear_tare();
   std::pair<bool, std::string> start_stream();
   std::pair<bool, std::string> stop_stream();
   std::pair<bool, std::string> request_single_frame();
@@ -109,6 +111,8 @@ public:
   std::array<double, 6> tare_offset() const;
   double tool_mass_kg() const;
   std::array<double, 3> tool_com_m() const;
+  double payload_mass_kg() const;
+  std::array<double, 3> payload_com_m() const;
 
   static double steady_now() noexcept;
 
@@ -127,12 +131,21 @@ private:
   void on_command_msg(const std_msgs::msg::String & msg);
   void io_loop();
 
+  enum class OutputFrame : uint8_t { Link6 = 0, BaseLink = 1, Sensor = 2 };
+
   std::filesystem::path calibration_file_;
   std::string interface_;
   std::string expected_version_;
   int device_id_{DEFAULT_DEVICE_ID};
   std::string model_;
   std::string frame_id_;
+  std::string output_frame_;
+  OutputFrame output_frame_kind_{OutputFrame::Link6};
+  std::array<double, 3> sensor_offset_m_{0.0, 0.0, 0.0315};
+  std::array<double, 3> reference_offset_m_{0.0, 0.0, 0.0};
+  std::array<double, 3> payload_default_com_m_{0.0, 0.0, 0.0};
+  geometry_msgs::msg::WrenchStamped wrench_msg_;
+  geometry_msgs::msg::WrenchStamped raw_wrench_msg_;
   std::string acquisition_mode_;
   std::atomic<int> frequency_hz_{1000};
   double poll_rate_hz_{1000.0};
@@ -153,14 +166,19 @@ private:
   std::string firmware_version_;
   std::string last_error_;
   std::optional<WrenchSample> latest_raw_;
+  std::optional<WrenchSample> latest_bare_compensated_;
   std::optional<WrenchSample> latest_wrench_;
   bool overload_warning_{false};
   std::array<double, 6> tare_offset_{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   double tool_mass_kg_{0.0};
   std::array<double, 3> tool_com_m_{0.0, 0.0, 0.0};
+  std::array<double, 6> runtime_tare_offset_{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  double payload_mass_kg_{0.0};
+  std::array<double, 3> payload_com_m_{0.0, 0.0, 0.0};
   std::string calibration_quality_json_{"{}"};
   std::optional<std::array<double, 6>> latest_joint_positions_;
   std::optional<std::array<double, 3>> latest_gravity_dir_;
+  std::optional<std::array<std::array<double, 3>, 3>> latest_sensor_rot_;
   uint64_t sample_count_{0};
   RateTracker rate_tracker_;
   double last_connect_attempt_{0.0};

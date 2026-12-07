@@ -56,6 +56,15 @@ ros2 launch paxini_driver px6d.launch.py
 ros2 launch paxini_driver px6d.launch.py arm:=px6d_right
 ```
 
+**Ubuntu 串口排查（CH340 无 `/dev/ttyUSB*` 或权限不足）**：若 `lsusb` 可见 `1a86:7523`（QinHeng CH340）但缺少 `/dev/ttyUSB0`，通常是系统 `brltty` 劫持了该设备；需卸载 `brltty` 并配置串口权限后重新插拔 USB：
+
+```bash
+sudo apt remove -y brltty
+sudo usermod -aG dialout $USER
+echo 'SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", MODE="0666"' | sudo tee /etc/udev/rules.d/99-ch340-px6d.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
 ## 3. 驱动职责与接口
 
 常驻驱动节点 `driver` 采用 C++（`rclcpp` + Linux 原生 `termios` / `SocketCAN`）实现，负责高频硬件通信，以及使用已有标定结果进行零偏和工具重力补偿；低频离线标定工具 `calibrate` 保持为独立 Python 客户端。
@@ -63,20 +72,23 @@ ros2 launch paxini_driver px6d.launch.py arm:=px6d_right
 正常采集及重连成功不打印 INFO；通信异常及数据断流才报警，同一异常持续期间只报一次，
 恢复收到有效六维力后重置告警。`stream_timeout_sec` 默认 1 秒，仅用于断流告警。
 
-- 发布 `wrench_raw_stamped`：未经零偏、重力补偿或滤波的传感器六维读数。
-- 发布 `wrench_stamped`：按已加载参数补偿后的六维力，单位 N / Nm，参考点仍为传感器原始参考点。
-- 发布 `sensor_status`：连接、固件版本、实际 `rx_hz`、已加载参数和拟合质量。
-- 订阅 `joint_states_feedback`：取得实际姿态，用于计算工具重力。
+- 发布 `wrench_raw_stamped`：未经零偏、重力补偿或滤波的传感器六维读数（`frame_id = wrench_sensor`）。
+- 发布 `wrench_stamped`：按已加载参数（离线工具标定 + 运行时负载清零）补偿后的六维力，单位 N / Nm。默认由 `config/px6d.yaml` 中的 `output_frame: link6`、`sensor_offset_m: [0, 0, 0.0315]`（PX6D-75A 工具侧载荷参考面）、`reference_offset_m: [0, 0, 0]` 自动搬移至 `link6` 法兰中心（也可设为 `base_link` 或 `sensor`）。
+- 发布 `sensor_status`：连接、固件版本、实际 `rx_hz`、参考系配置、已加载工具参数、运行时负载清零参数（`payload_mass_kg`、`payload_com_m`、`runtime_tare_offset`）与拟合质量。
+- 订阅 `joint_states_feedback`：取得实际姿态，用于计算工具重力与负载重力。
 - `reload_config`（`std_srvs/srv/Trigger`）：重新读取 `calibration_file` 中的零偏、质量和重心，
-  原子更新补偿参数并重置滤波器，无需重启驱动。标定程序保存结果后自动调用。
+  原子更新补偿参数、清空运行时负载清零并重置滤波器，无需重启驱动。标定程序保存结果后自动调用。
+- `tare` / `clear_tare`（`std_srvs/srv/Trigger`）：运行时单姿态负载清零与清除。夹取新物体后调用 `tare`，驱动按当前平放姿态下的重力方向估计夹取物质量（并按力矩反推或使用 `payload_default_com_m` 设定质心）同时将当前读数归零，**不修改磁盘标定文件**；后续旋转姿态时动态扣除该物体重力。释放物体后调用 `clear_tare` 恢复纯工具标定状态。
 - 硬件服务 `calibrate`（0x10 硬件指令）、`start_stream`、`stop_stream`、`read_once`、`get_version`。
-- `command` 支持 `reload_config`、`calibrate`、`start`、`stop`、`read_once`、`version`、
+- `command` 支持 `reload_config`、`tare`、`clear_tare`、`calibrate`、`start`、`stop`、`read_once`、`version`、
   `set_freq:<hz>`、`set_id:<id>`、`set_mode:can`、`set_mode:canfd`。
 
-手动重新加载参数：
+手动重新加载参数 / 运行时负载清零：
 
 ```bash
 ros2 service call /arm_4/reload_config std_srvs/srv/Trigger '{}'
+ros2 service call /arm_4/tare std_srvs/srv/Trigger '{}'
+ros2 service call /arm_4/clear_tare std_srvs/srv/Trigger '{}'
 ```
 
 ## 4. 独立标定程序
