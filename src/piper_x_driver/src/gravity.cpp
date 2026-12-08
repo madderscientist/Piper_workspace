@@ -425,21 +425,30 @@ Mat6 joint_mass_matrix(
     const Eigen::Map<const Eigen::Vector3d> c(fk.centers[k].data());
     const Eigen::Map<const RowMat3> r(&fk.rots[k][0][0]);
     const Eigen::Map<const RowMat3> i_local(&((k < 6) ? chain_inertias[k] : eff_i)[0][0]);
-    Eigen::Matrix<double, 3, 6> jv = Eigen::Matrix<double, 3, 6>::Zero();
-    Eigen::Matrix<double, 3, 6> jw = Eigen::Matrix<double, 3, 6>::Zero();
-    for (int j = 0; j <= std::min(k, 5); ++j) {
+    const int n = std::min(k + 1, 6);
+    Eigen::Vector3d jv[6], wl[6], iwl[6];
+    for (int j = 0; j < n; ++j) {
       const Eigen::Map<const Eigen::Vector3d> z(fk.axes[j].data());
       const Eigen::Map<const Eigen::Vector3d> o(fk.origins[j].data());
-      jv.col(j) = z.cross(c - o);
-      jw.col(j) = z;
+      jv[j] = z.cross(c - o);
+      wl[j] = r.transpose() * z;
+      iwl[j] = i_local * wl[j];
     }
     const double mass_k = (k < 6) ? def_masses[k] : m6;
-    m += mass_k * jv.transpose() * jv + jw.transpose() * (r * i_local * r.transpose()) * jw;
+    for (int i = 0; i < n; ++i) {
+      for (int j = i; j < n; ++j) {
+        m(i, j) += mass_k * jv[i].dot(jv[j]) + wl[i].dot(iwl[j]);
+      }
+    }
+  }
+  Vec6 sqrt_s{};
+  for (int i = 0; i < 6; ++i) {
+    sqrt_s[i] = std::sqrt(scales[i]);
   }
   Mat6 out{};
   for (int i = 0; i < 6; ++i) {
-    for (int j = 0; j < 6; ++j) {
-      out[i][j] = std::sqrt(scales[i] * scales[j]) * m(i, j);
+    for (int j = i; j < 6; ++j) {
+      out[i][j] = out[j][i] = sqrt_s[i] * sqrt_s[j] * m(i, j);
     }
   }
   return out;

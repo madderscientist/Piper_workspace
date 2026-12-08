@@ -634,11 +634,12 @@ void PaxiniDriverNode::process_event(const ProtocolEvent & ev, double now_sec) {
       firmware_version_ = *ev.version;
     }
 
-    if (ev.wrench.has_value() && ev.wrench->is_finite()) {
+    const bool finite = ev.wrench.has_value() && ev.wrench->is_finite();
+    if (finite) {
       overload_warning_ = ev.wrench->exceeds_overload_alarm(model_);
     }
     // 超过满量程 200% 的帧（饱和或伪帧头碰巧通过 CRC8 的错位帧）不可信，丢弃
-    if (ev.wrench.has_value() && ev.wrench->is_finite() && !overload_warning_) {
+    if (finite && !overload_warning_) {
       const WrenchSample & raw = *ev.wrench;
       latest_raw_ = raw;
       last_wrench_time_ = now_sec;

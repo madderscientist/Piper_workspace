@@ -392,6 +392,18 @@ void SocketCanArm::parse_frame(
       motor_torque_[j] = current * HIGH_SPD_TORQUE_SCALE[j];
       motor_stamp_[j] = rx_stamp;
       has_motor_[j] = true;
+      if (has_joint_pair_[j / 2]) {
+        const double dt_j = rx_stamp - joint_pair_stamp_[j / 2];
+        if (std::abs(dt_j) < 0.05) {
+          const double diff =
+            static_cast<double>(get_be_i32(d + 4)) * 1e-3 - (joint_pos_[j] + motor_vel_[j] * dt_j);
+          // 1 s 一阶低通，平均掉 1 mrad 量化与两路帧的采样时差
+          const double a = (motor_offset_stamp_[j] < 0.0)
+            ? 1.0 : 1.0 - std::exp(-std::max(0.0, rx_stamp - motor_offset_stamp_[j]));
+          motor_pos_offset_[j] += a * (diff - motor_pos_offset_[j]);
+          motor_offset_stamp_[j] = rx_stamp;
+        }
+      }
       break;
     }
     case 0x261:
@@ -868,8 +880,16 @@ void SocketCanArm::cartesian(
 }
 
 void SocketCanArm::mit(const MitTarget & command) {
+  // 电机在自身位置系执行 kp(p - q)，目标需从主板关节系平移过去，否则大 kp 下产生 kp*零位差 的静态力矩误差
+  MitTarget motor_cmd = command;
+  {
+    std::lock_guard<std::mutex> rlock(rx_mu_);
+    for (int i = 0; i < 6; ++i) {
+      motor_cmd.position[i] += motor_pos_offset_[i];
+    }
+  }
   std::lock_guard<std::mutex> tlock(tx_mu_);
-  const auto frames = encode_mit_command(command);
+  const auto frames = encode_mit_command(motor_cmd);
   send_frames_batch(frames.data(), frames.size());
   mit_output_ = frames;
 }

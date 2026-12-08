@@ -172,6 +172,8 @@ void Controller::reset_dynamics_state(bool clear_compensation) {
   target_velocity = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   target_hold_time_ = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   previous_target_.reset();
+  damping_dq_ = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  damping_dq_time_ = 0.0;
   if (clear_compensation) {
     gravity = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
     friction = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
@@ -594,6 +596,8 @@ MitTarget Controller::compute_cartesian_mit(
   constexpr double kTaskDampingZeta = 0.85;
   // 软件环约 20 ms 延迟使 >11 Hz 的软件阻尼反相，低通测量速度以免泵激约 23 Hz 的电机侧传动模态
   constexpr double kDampingVelLpfHz = 10.0;
+  // 软件环总延迟（反馈时龄 + 机械臂指令通路 + 零阶保持）实测 19–21 ms，取偏小值避免过度外推
+  constexpr double kLoopDelayS = 0.018;
   constexpr double kMaxCanRate = 22.0;
   constexpr double kDlsLambda2 = 1e-4;
   static constexpr std::array<long, 6> kCarrierLsbMult = {{2, 2, 2, 6, 6, 6}};
@@ -624,17 +628,16 @@ MitTarget Controller::compute_cartesian_mit(
   // 阶段 2（可选）：200 Hz 外环标量各向同性解耦导纳（合并在同一控制周期内，默认关闭）
   Eigen::Vector3d p_des;
   Eigen::Matrix3d r_des;
-  Eigen::Vector3d v_ff = Eigen::Vector3d::Zero();
-  Eigen::Vector3d w_ff = Eigen::Vector3d::Zero();
+  Eigen::Matrix<double, 6, 1> twist_ff = Eigen::Matrix<double, 6, 1>::Zero();
   Eigen::Matrix<double, 6, 1> acc_ff = Eigen::Matrix<double, 6, 1>::Zero();
   Vec6 eff_kp;
+  const double now_s = clock_();
   if (admittance_config.enabled) {
     const auto adm = admittance_.step(
-      cart, p_curr, r_curr, external_wrench_, admittance_config, clock_(), m_eff, i_eff);
+      cart, p_curr, r_curr, external_wrench_, admittance_config, now_s, m_eff, i_eff);
     p_des = adm.position;
     r_des = adm.rotation;
-    v_ff = adm.linear_velocity;
-    w_ff = adm.angular_velocity;
+    twist_ff << adm.linear_velocity, adm.angular_velocity;
     acc_ff << adm.linear_acceleration, adm.angular_acceleration;
     eff_kp = adm.kp;
   } else {
@@ -653,7 +656,6 @@ MitTarget Controller::compute_cartesian_mit(
   const Vec6 dq = sample.has_velocity_torque
     ? sample.velocity
     : Vec6{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-  const double now_s = clock_();
   const double dt_d = now_s - damping_dq_time_;
   const double a_d = (dt_d > 0.0 && dt_d < 0.1)
     ? 1.0 - std::exp(-detail::kTwoPi * kDampingVelLpfHz * dt_d) : 1.0;
@@ -718,23 +720,19 @@ MitTarget Controller::compute_cartesian_mit(
   Eigen::Matrix<double, 6, 1> wrench_net;
   wrench_net.head<3>() =
     kp_vec.head<3>().cwiseProduct(p_des - p_curr) -
-    damped_block_wrench(a_vv, d_v_vec, v_ee.head<3>() - v_ff);
+    damped_block_wrench(a_vv, d_v_vec, v_ee.head<3>() - twist_ff.head<3>());
   wrench_net.tail<3>() =
     kp_vec.tail<3>().cwiseProduct(e_r) -
-    damped_block_wrench(a_ww, d_w_vec, v_ee.tail<3>() - w_ff);
+    damped_block_wrench(a_ww, d_w_vec, v_ee.tail<3>() - twist_ff.tail<3>());
 
   Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_net;
   if (admittance_config.enabled) {
     // 阻尼最小二乘映射到关节空间，奇异附近不放大
     const Eigen::LDLT<Eigen::Matrix<double, 6, 6>> jjt(
       j_mat * j_mat.transpose() + kDlsLambda2 * Eigen::Matrix<double, 6, 6>::Identity());
-    Eigen::Matrix<double, 6, 1> twist_ff;
-    twist_ff << v_ff, w_ff;
     // 硬件 kd 以参考关节速度为目标，否则关节空间阻尼会拖拽运动并带出平转耦合
-    const Eigen::Matrix<double, 6, 1> dq_ref = j_mat.transpose() * jjt.solve(twist_ff);
-    for (int i = 0; i < 6; ++i) {
-      out.velocity[i] = dq_ref(i);
-    }
+    Eigen::Map<Eigen::Matrix<double, 6, 1>>(out.velocity.data()) =
+      j_mat.transpose() * jjt.solve(twist_ff);
     if (admittance_config.accel_ff_gain > 0.0) {
       tau_raw += admittance_config.accel_ff_gain *
         (m_full * (j_mat.transpose() * jjt.solve(acc_ff)));
@@ -743,15 +741,17 @@ MitTarget Controller::compute_cartesian_mit(
   for (int i = 0; i < 6; ++i) {
     const double t_max = 8.0 * JOINT_TORQUE_B[i] * JOINT_TORQUE_C[i];
     const double tau_i = std::clamp(tau_raw(i), -t_max, t_max);
-    // Fold Cartesian spring torque into an exact quantized positive kp carrier so the
-    // motor ESC 20 kHz position & velocity loops remain active with zero quantization drift.
-    const double kp_foc = static_cast<double>(kCarrierLsbMult[i]) * MIT_KP_LSB[i];
+    // 硬件 kp 取 diag(J^T K J)：折叠后总力矩 = tau(q_meas) + kp_foc (q_meas - q)，对角刚度不经软件环延迟
+    const double kp_foc = static_cast<double>(std::clamp<long>(
+      std::lrint(k_q(i, i) / MIT_KP_LSB[i]), kCarrierLsbMult[i], MIT_KP_STEPS)) * MIT_KP_LSB[i];
+    // 弹簧中心按参考速度外推一个环路延迟，跟随参考运动时不产生关节空间拖拽
+    const double q_pred = q_meas[i] + kLoopDelayS * out.velocity[i];
     const double dq_fold = std::clamp(
       tau_i / kp_foc,
-      std::max(-0.8, -11.5 - q_meas[i]),
-      std::min(0.8, 11.5 - q_meas[i]));
+      std::max(-0.8, -11.5 - q_pred),
+      std::min(0.8, 11.5 - q_pred));
     out.kp[i] = kp_foc;
-    out.position[i] = q_meas[i] + dq_fold;
+    out.position[i] = q_pred + dq_fold;
     out.torque[i] = tau_i - kp_foc * dq_fold;
   }
   return out;
@@ -979,16 +979,13 @@ void Controller::send_mit(
     active_imp[i] =
       (resolved_kd[i] >= MIT_KD_LSB[i]) && (std::lrint(effective_kp[i] / MIT_KP_LSB[i]) > 0);
     if (!active_imp[i]) {
-      stiction_errors[i] = 0.0;
-      stiction_target_vels[i] = 0.0;
-    } else if (has_ref_vel) {
-      stiction_errors[i] = 0.0;
+      continue;
+    }
+    if (has_ref_vel) {
       stiction_target_vels[i] = command.velocity[i];
     } else if (is_cart_mit) {
-      const double ref_kp = std::max(effective_kp[i], kp[i]);
-      const double total_spring_tau = effective_kp[i] * position_errors[i] + command.torque[i];
-      stiction_errors[i] = total_spring_tau / std::max(ref_kp, 1e-6);
-      stiction_target_vels[i] = 0.0;
+      stiction_errors[i] =
+        (effective_kp[i] * position_errors[i] + command.torque[i]) / std::max(kp[i], 1e-6);
     } else {
       stiction_errors[i] = position_errors[i];
       stiction_target_vels[i] = target_velocities[i];

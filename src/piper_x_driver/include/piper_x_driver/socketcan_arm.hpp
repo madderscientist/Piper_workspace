@@ -117,6 +117,9 @@ private:
   double motor_stamp_[6]{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
   Vec6 motor_vel_{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 motor_torque_{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  // 电机自身位置（MIT 位置环所用）减主板关节反馈的零位差
+  Vec6 motor_pos_offset_{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  double motor_offset_stamp_[6]{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
 
   bool has_pose_part_[3]{false, false, false};
   double pose_stamp_[3]{-1.0, -1.0, -1.0};

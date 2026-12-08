@@ -135,7 +135,7 @@ def test_merged_admittance_improves_free_space_straightness_and_contact_insertio
             scene_cfg=SimSceneConfig(shape='hexagon', clearance_m=0.0005, tip_offset_m=(0.0, 0.0, 0.220)),
             impedance_mode='cartesian_tip',
             inner_control_hz=200,
-            can_delay_substeps=10,
+            can_delay_substeps=20,
             gravity_compensation_mode='analytic',
             arm_gravity_mode='matched',
             cartesian_kp=(400.0, 400.0, 400.0, 12.0, 12.0, 12.0),
@@ -163,12 +163,12 @@ def test_merged_admittance_improves_free_space_straightness_and_contact_insertio
     assert cross_err[True][0] < 0.6 * cross_err[False][0]
     assert cross_err[True][1] < cross_err[False][1]
 
-    # 2. Hard-contact peg-in-hole insertion with merged 200 Hz admittance + 10 ms CAN delay
+    # 2. Hard-contact peg-in-hole insertion with merged 200 Hz admittance + measured ~20 ms loop delay
     sim_ins = PiperWrenchInsertSim(
         scene_cfg=SimSceneConfig(shape='hexagon', clearance_m=0.0005, tip_offset_m=(0.0, 0.0, 0.220)),
         impedance_mode='cartesian_tip',
         inner_control_hz=200,
-        can_delay_substeps=10,
+        can_delay_substeps=20,
         gravity_compensation_mode='analytic',
         arm_gravity_mode='matched',
         admittance_enabled=True,

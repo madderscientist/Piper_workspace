@@ -865,10 +865,10 @@ class PiperWrenchInsertSim:
                     p_des, q_des, eff_kp, acc_ff = self._step_admittance(
                         p_bt, q_bt, q_meas, offset_link6, 1.0 / float(self.inner_control_hz), m_eff, i_eff,
                     )
-                    jjt = j_b @ j_b.T + 1e-4 * np.eye(6)
-                    dq_ff = j_b.T @ np.linalg.solve(jjt, self._adm_ff_out)
-                    if self.admittance_accel_ff_gain > 0.0:
-                        tau_ff = self.admittance_accel_ff_gain * (m_hat @ (j_b.T @ np.linalg.solve(jjt, acc_ff)))
+                    dq_ff, ddq_ff = (j_b.T @ np.linalg.solve(
+                        j_b @ j_b.T + 1e-4 * np.eye(6), np.column_stack((self._adm_ff_out, acc_ff))
+                    )).T
+                    tau_ff = self.admittance_accel_ff_gain * (m_hat @ ddq_ff)
                 else:
                     p_des, q_des, eff_kp = self.cmd_p_b, self.cmd_q_bt, self.cartesian_kp
                 e_p = p_des - p_bt
@@ -883,13 +883,17 @@ class PiperWrenchInsertSim:
                 tau_cart = j_b.T @ (eff_kp * np.concatenate([e_p, e_r])) - can_kd @ (self._damping_dq - dq_ff) + tau_ff
                 self._latched_dq_ff = dq_ff
                 if np.any(eff_kp > 0.0):
-                    kp_foc = np.asarray(CARTESIAN_CARRIER_LSB_MULT, dtype=np.float64) * np.asarray(MIT_KP_LSB, dtype=np.float64)
+                    # Mirrors piper_x_driver: hardware kp carries diag(J^T K J) so the diagonal stiffness bypasses the CAN delay
+                    kq_diag = eff_kp @ j_b ** 2
+                    kp_foc = np.clip(np.rint(kq_diag / MIT_KP_LSB), CARTESIAN_CARRIER_LSB_MULT, 4095) * MIT_KP_LSB
                     dq_fold = np.clip(tau_cart / kp_foc, -0.8, 0.8)
                 else:
                     kp_foc = np.zeros(6, dtype=np.float64)
                     dq_fold = np.zeros(6, dtype=np.float64)
                 self._latched_foc_kp = kp_foc
-                self._latched_foc_pos = q_meas + dq_fold
+                # Driver extrapolates the spring center by dq_ref over its measured loop delay; here the sim's own delay
+                loop_delay_s = self.can_delay_substeps * float(self.model.opt.timestep) + 0.5 / float(self.inner_control_hz)
+                self._latched_foc_pos = q_meas + dq_fold + loop_delay_s * dq_ff
                 self._latched_cart_tau = tau_cart - kp_foc * dq_fold
             # Motor hardware FOC executes kp_foc & joint_kd at ~20 kHz against true instantaneous motor state
             return (

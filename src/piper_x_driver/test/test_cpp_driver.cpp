@@ -524,7 +524,11 @@ TEST(PiperXDriverCppTest, ControllerAdaptiveStiffnessStictionGripperAndWrenchLaw
   const Vec6 auto_kd_long = arm.mit_out_->kd;
   const Vec3 expected_fb{{650.0 * 0.005, 650.0 * (-0.004), 650.0 * (-0.010)}};
   for (size_t j = 0; j < 6; ++j) {
-    EXPECT_GT(arm.mit_out_->kp[j], 0.0);
+    double kq_jj = 0.0;
+    for (size_t k = 0; k < 6; ++k) {
+      kq_jj += cart_cmd.kp[k] * jac_b[k][j] * jac_b[k][j];
+    }
+    EXPECT_NEAR(arm.mit_out_->kp[j], kq_jj, 0.5 * MIT_KP_LSB[j] + 1e-9);
     EXPECT_GT(auto_kd_long[j], 0.0);
     const double expected_imp =
       jac_b[0][j] * expected_fb[0] + jac_b[1][j] * expected_fb[1] + jac_b[2][j] * expected_fb[2];
