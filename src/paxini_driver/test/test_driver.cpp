@@ -341,6 +341,13 @@ TEST(PaxiniDriverTest, RosDriverRawCompensationReloadAndShutdown) {
   EXPECT_NEAR(node->latest_wrench()->fx, 2.0, 1e-6);
   EXPECT_NEAR(node->latest_wrench()->fz, 5.0, 1e-6);
 
+  ProtocolEvent glitch_ev;
+  glitch_ev.cmd = CMD_START_AUTO;
+  glitch_ev.wrench = WrenchSample{-5.17, -0.98, -0.59, -2.3e-13, 6.2e-36, -7.6e30};
+  node->process_event(glitch_ev, PaxiniDriverNode::steady_now());
+  EXPECT_NEAR(node->latest_wrench()->fz, 5.0, 1e-6);
+  EXPECT_TRUE(YAML::Load(node->status_json())["overload_warning"].as<bool>());
+
   const double t0 = PaxiniDriverNode::steady_now();
   node->process_event(next_ev, t0);
   ros_logs.clear();

@@ -61,6 +61,7 @@
     ['adm-inertia',      'inertia_kgm2',      4, undefined, true],
     ['adm-zeta',         'damping_ratio',     3, undefined, true],
     ['adm-vel-ff',       'vel_ff_lpf_hz',     2, 0,         true],
+    ['adm-accel-ff',     'accel_ff_gain',     2, 0.5,       false],
     ['adm-inner-kp-pos', 'inner_kp_pos',      1, undefined, true],
     ['adm-inner-kp-rot', 'inner_kp_rot',      2, undefined, true],
     ['adm-dpos',         'damping_pos',       2, undefined, true],

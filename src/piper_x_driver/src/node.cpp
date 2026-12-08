@@ -19,7 +19,7 @@ struct AdmParamSpec {
   bool strict_min;
 };
 
-constexpr std::array<AdmParamSpec, 18> kAdmParamSpecs = {{
+constexpr std::array<AdmParamSpec, 19> kAdmParamSpecs = {{
   {"admittance_mass_kg", &CartesianAdmittanceConfig::mass_kg, 0.2, false},
   {"admittance_inertia_kgm2", &CartesianAdmittanceConfig::inertia_kgm2, 0.005, false},
   {"admittance_damping_ratio", &CartesianAdmittanceConfig::damping_ratio, 0.1, false},
@@ -30,6 +30,7 @@ constexpr std::array<AdmParamSpec, 18> kAdmParamSpecs = {{
   {"admittance_inner_kp_pos", &CartesianAdmittanceConfig::inner_kp_pos, 0.0, true},
   {"admittance_inner_kp_rot", &CartesianAdmittanceConfig::inner_kp_rot, 0.0, true},
   {"admittance_vel_ff_lpf_hz", &CartesianAdmittanceConfig::vel_ff_lpf_hz, -1e9, false},
+  {"admittance_accel_ff_gain", &CartesianAdmittanceConfig::accel_ff_gain, 0.0, false},
   {"admittance_wrench_lpf_hz", &CartesianAdmittanceConfig::wrench_lpf_hz, 0.0, false},
   {"admittance_force_deadzone_n", &CartesianAdmittanceConfig::force_deadzone_n, 0.0, false},
   {"admittance_torque_deadzone_nm", &CartesianAdmittanceConfig::torque_deadzone_nm, 0.0, false},
@@ -557,7 +558,8 @@ void DriverNode::on_external_wrench(const geometry_msgs::msg::WrenchStamped::Sha
     msg->wrench.force.x, msg->wrench.force.y, msg->wrench.force.z,
     msg->wrench.torque.x, msg->wrench.torque.y, msg->wrench.torque.z,
   }};
-  control_->update_external_wrench(w, msg->header.frame_id, steady_now());
+  const double stamp_s = msg->header.stamp.sec + 1e-9 * msg->header.stamp.nanosec;
+  control_->update_external_wrench(w, msg->header.frame_id, stamp_s, steady_now());
 }
 
 Feedback DriverNode::calibration_feedback(std::optional<Feedback> sample) {

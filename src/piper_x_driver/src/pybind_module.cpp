@@ -65,6 +65,44 @@ py::array_t<double> mat6_to_numpy(const Mat6 & m) {
   return arr;
 }
 
+struct InertiaArgs {
+  Vec6 q{};
+  std::optional<double> mass_kg;
+  std::optional<Vec3> com_m;
+  Vec6 scales{};
+  std::optional<Mat3> inertia_tensor;
+};
+
+InertiaArgs parse_inertia_args(
+  const py::sequence & position,
+  const py::object & mass_kg,
+  const py::object & com_m,
+  const py::sequence & scales,
+  const py::object & inertia_tensor)
+{
+  InertiaArgs out;
+  out.q = seq_to_vec6(position, "position");
+  if (!mass_kg.is_none()) {
+    out.mass_kg = py::cast<double>(mass_kg);
+  }
+  if (!com_m.is_none()) {
+    out.com_m = seq_to_vec3(com_m.cast<py::sequence>(), "com_m");
+  }
+  out.scales = seq_to_vec6(scales, "scales");
+  if (!inertia_tensor.is_none()) {
+    py::sequence rows = inertia_tensor.cast<py::sequence>();
+    Mat3 mat{};
+    for (int r = 0; r < 3; ++r) {
+      py::sequence row = rows[r].cast<py::sequence>();
+      for (int c = 0; c < 3; ++c) {
+        mat[r][c] = py::cast<double>(row[c]);
+      }
+    }
+    out.inertia_tensor = mat;
+  }
+  return out;
+}
+
 py::dict frame_to_dict(const RawCanFrame & f) {
   py::dict d;
   d["can_id"] = f.can_id;
@@ -186,29 +224,29 @@ PYBIND11_MODULE(_core, m) {
        const py::sequence & scales,
        py::object inertia_tensor)
     {
-      const Vec6 q = seq_to_vec6(position, "position");
-      std::optional<double> mk;
-      if (!mass_kg.is_none()) {
-        mk = py::cast<double>(mass_kg);
-      }
-      std::optional<Vec3> cm;
-      if (!com_m.is_none()) {
-        cm = seq_to_vec3(com_m.cast<py::sequence>(), "com_m");
-      }
-      const Vec6 sc = seq_to_vec6(scales, "scales");
-      std::optional<Mat3> it;
-      if (!inertia_tensor.is_none()) {
-        py::sequence rows = inertia_tensor.cast<py::sequence>();
-        Mat3 mat{};
-        for (int r = 0; r < 3; ++r) {
-          py::sequence row = rows[r].cast<py::sequence>();
-          for (int c = 0; c < 3; ++c) {
-            mat[r][c] = py::cast<double>(row[c]);
-          }
-        }
-        it = mat;
-      }
-      return vec6_to_tuple(joint_inertias(q, end_effector, mk, cm, sc, it));
+      const auto args = parse_inertia_args(position, mass_kg, com_m, scales, inertia_tensor);
+      return vec6_to_tuple(joint_inertias(
+        args.q, end_effector, args.mass_kg, args.com_m, args.scales, args.inertia_tensor));
+    },
+    py::arg("position"),
+    py::arg("end_effector") = "teaching_handle",
+    py::arg("mass_kg") = py::none(),
+    py::arg("com_m") = py::none(),
+    py::arg("scales") = py::make_tuple(1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
+    py::arg("inertia_tensor") = py::none());
+
+  m.def(
+    "joint_mass_matrix",
+    [](const py::sequence & position,
+       const std::string & end_effector,
+       py::object mass_kg,
+       py::object com_m,
+       const py::sequence & scales,
+       py::object inertia_tensor)
+    {
+      const auto args = parse_inertia_args(position, mass_kg, com_m, scales, inertia_tensor);
+      return mat6_to_numpy(joint_mass_matrix(
+        args.q, end_effector, args.mass_kg, args.com_m, args.scales, args.inertia_tensor));
     },
     py::arg("position"),
     py::arg("end_effector") = "teaching_handle",

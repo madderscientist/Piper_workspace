@@ -522,15 +522,25 @@ void Controller::cartesian_mit(const CartesianMitTarget & raw_cmd) {
 }
 
 void Controller::update_external_wrench(
-  const Vec6 & wrench, std::string_view frame_id, double now_s) noexcept
+  const Vec6 & wrench, std::string_view frame_id, double stamp_s, double now_s) noexcept
 {
   for (double v : wrench) {
     if (!std::isfinite(v)) {
       return;
     }
   }
-  external_wrench_.wrench = wrench;
-  external_wrench_.frame = parse_wrench_frame(frame_id);
+  // 主循环每周期成批处理回调，采样间隔只能取自消息时间戳
+  const WrenchFrame frame = parse_wrench_frame(frame_id);
+  const double dt = stamp_s - wrench_stamp_;
+  const double fc = admittance_config.wrench_lpf_hz;
+  const double alpha =
+    (external_wrench_.valid && frame == external_wrench_.frame && fc > 0.0 && dt > 0.0)
+    ? 1.0 - std::exp(-detail::kTwoPi * fc * dt) : 1.0;
+  for (size_t i = 0; i < 6; ++i) {
+    external_wrench_.wrench[i] += alpha * (wrench[i] - external_wrench_.wrench[i]);
+  }
+  wrench_stamp_ = stamp_s;
+  external_wrench_.frame = frame;
   external_wrench_.received_at = now_s;
   external_wrench_.valid = true;
 }
@@ -582,7 +592,10 @@ MitTarget Controller::compute_cartesian_mit(
   constexpr double kHfZeta = 0.70;
   constexpr double kDelayCompS = 0.010;
   constexpr double kTaskDampingZeta = 0.85;
+  // 软件环约 20 ms 延迟使 >11 Hz 的软件阻尼反相，低通测量速度以免泵激约 23 Hz 的电机侧传动模态
+  constexpr double kDampingVelLpfHz = 10.0;
   constexpr double kMaxCanRate = 22.0;
+  constexpr double kDlsLambda2 = 1e-4;
   static constexpr std::array<long, 6> kCarrierLsbMult = {{2, 2, 2, 6, 6, 6}};
   static const std::string kDefaultEffector = "teaching_handle";
 
@@ -591,12 +604,12 @@ MitTarget Controller::compute_cartesian_mit(
     effector.has_value() ? std::optional<double>(effector->mass_kg) : std::nullopt;
   const std::optional<Vec3> eff_com =
     effector.has_value() ? std::optional<Vec3>(effector->com_m) : std::nullopt;
-  const Vec6 inertias = gravity_model.has_value()
-    ? gravity_model->inertias(q_meas, eff_name, eff_mass, eff_com)
-    : joint_inertias(q_meas, eff_name, eff_mass, eff_com);
+  const Mat6 mass_mat = gravity_model.has_value()
+    ? gravity_model->mass_matrix(q_meas, eff_name, eff_mass, eff_com)
+    : joint_mass_matrix(q_meas, eff_name, eff_mass, eff_com);
+  const Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> m_full(&mass_mat[0][0]);
 
-  const Eigen::Matrix<double, 6, 1> m_vec =
-    Eigen::Map<const Eigen::Matrix<double, 6, 1>>(inertias.data()).cwiseMax(1e-6);
+  const Eigen::Matrix<double, 6, 1> m_vec = m_full.diagonal().cwiseMax(1e-6);
   const Eigen::Matrix<double, 6, 1> inv_m = m_vec.cwiseInverse();
   const Eigen::Matrix<double, 6, 1> inv_sqrt_m = inv_m.cwiseSqrt();
 
@@ -613,6 +626,7 @@ MitTarget Controller::compute_cartesian_mit(
   Eigen::Matrix3d r_des;
   Eigen::Vector3d v_ff = Eigen::Vector3d::Zero();
   Eigen::Vector3d w_ff = Eigen::Vector3d::Zero();
+  Eigen::Matrix<double, 6, 1> acc_ff = Eigen::Matrix<double, 6, 1>::Zero();
   Vec6 eff_kp;
   if (admittance_config.enabled) {
     const auto adm = admittance_.step(
@@ -621,6 +635,7 @@ MitTarget Controller::compute_cartesian_mit(
     r_des = adm.rotation;
     v_ff = adm.linear_velocity;
     w_ff = adm.angular_velocity;
+    acc_ff << adm.linear_acceleration, adm.angular_acceleration;
     eff_kp = adm.kp;
   } else {
     p_des = Eigen::Map<const Eigen::Vector3d>(cart.position.data());
@@ -638,6 +653,14 @@ MitTarget Controller::compute_cartesian_mit(
   const Vec6 dq = sample.has_velocity_torque
     ? sample.velocity
     : Vec6{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  const double now_s = clock_();
+  const double dt_d = now_s - damping_dq_time_;
+  const double a_d = (dt_d > 0.0 && dt_d < 0.1)
+    ? 1.0 - std::exp(-detail::kTwoPi * kDampingVelLpfHz * dt_d) : 1.0;
+  for (int i = 0; i < 6; ++i) {
+    damping_dq_[i] += a_d * (dq[i] - damping_dq_[i]);
+  }
+  damping_dq_time_ = now_s;
   const Eigen::Vector3d e_r = rotation_error_vec(r_des, r_curr);
 
   // 仅将高频模态（w_hf = omega^2 / (omega^2 + omega_c^2)）交给 20 kHz 硬件 ESC 阻尼
@@ -689,7 +712,7 @@ MitTarget Controller::compute_cartesian_mit(
     return s.cwiseProduct(eig.eigenvectors() * scale.cwiseProduct(z));
   };
 
-  const Eigen::Map<const Eigen::Matrix<double, 6, 1>> dq_vec(dq.data());
+  const Eigen::Map<const Eigen::Matrix<double, 6, 1>> dq_vec(damping_dq_.data());
   const Eigen::Matrix<double, 6, 1> v_ee = j_mat * dq_vec;
 
   Eigen::Matrix<double, 6, 1> wrench_net;
@@ -700,7 +723,23 @@ MitTarget Controller::compute_cartesian_mit(
     kp_vec.tail<3>().cwiseProduct(e_r) -
     damped_block_wrench(a_ww, d_w_vec, v_ee.tail<3>() - w_ff);
 
-  const Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_net;
+  Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_net;
+  if (admittance_config.enabled) {
+    // 阻尼最小二乘映射到关节空间，奇异附近不放大
+    const Eigen::LDLT<Eigen::Matrix<double, 6, 6>> jjt(
+      j_mat * j_mat.transpose() + kDlsLambda2 * Eigen::Matrix<double, 6, 6>::Identity());
+    Eigen::Matrix<double, 6, 1> twist_ff;
+    twist_ff << v_ff, w_ff;
+    // 硬件 kd 以参考关节速度为目标，否则关节空间阻尼会拖拽运动并带出平转耦合
+    const Eigen::Matrix<double, 6, 1> dq_ref = j_mat.transpose() * jjt.solve(twist_ff);
+    for (int i = 0; i < 6; ++i) {
+      out.velocity[i] = dq_ref(i);
+    }
+    if (admittance_config.accel_ff_gain > 0.0) {
+      tau_raw += admittance_config.accel_ff_gain *
+        (m_full * (j_mat.transpose() * jjt.solve(acc_ff)));
+    }
+  }
   for (int i = 0; i < 6; ++i) {
     const double t_max = 8.0 * JOINT_TORQUE_B[i] * JOINT_TORQUE_C[i];
     const double tau_i = std::clamp(tau_raw(i), -t_max, t_max);
@@ -930,12 +969,21 @@ void Controller::send_mit(
   }
   std::array<bool, 6> active_imp{};
   Vec6 stiction_errors{}, stiction_target_vels{};
+  // 有速度参考的关节（动、静摩擦）都按参考补偿，不随测量噪声、振动与反馈力矩换向
+  Vec6 friction_velocity = velocity;
   for (int i = 0; i < 6; ++i) {
+    const bool has_ref_vel = std::abs(command.velocity[i]) > 1e-9;
+    if (has_ref_vel) {
+      friction_velocity[i] = command.velocity[i];
+    }
     active_imp[i] =
       (resolved_kd[i] >= MIT_KD_LSB[i]) && (std::lrint(effective_kp[i] / MIT_KP_LSB[i]) > 0);
     if (!active_imp[i]) {
       stiction_errors[i] = 0.0;
       stiction_target_vels[i] = 0.0;
+    } else if (has_ref_vel) {
+      stiction_errors[i] = 0.0;
+      stiction_target_vels[i] = command.velocity[i];
     } else if (is_cart_mit) {
       const double ref_kp = std::max(effective_kp[i], kp[i]);
       const double total_spring_tau = effective_kp[i] * position_errors[i] + command.torque[i];
@@ -948,7 +996,7 @@ void Controller::send_mit(
   }
   const Vec6 raw_friction = friction_model.has_value()
     ? friction_model->torques(
-        q_meas, velocity, stiction_errors, stiction_target_vels,
+        q_meas, friction_velocity, stiction_errors, stiction_target_vels,
         raw_gravity, static_frictions,
         friction_error_epsilon, friction_velocity_epsilon, active_imp)
     : Vec6{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};

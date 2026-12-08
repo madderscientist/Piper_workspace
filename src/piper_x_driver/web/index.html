@@ -96,6 +96,7 @@
           <div class="grid-2 adv-grid">
             <label><span>阻尼比 ζ（默认 1.0 临界）</span><input type="number" id="adm-zeta" min="0.1" step="0.05" value="1.0"></label>
             <label><span>速度前馈截止 (Hz, 0=自动, &lt;0=关)</span><input type="number" id="adm-vel-ff" step="0.2" value="0"></label>
+            <label><span>惯量加速度前馈比例 β (0=关)</span><input type="number" id="adm-accel-ff" min="0" step="0.1" value="0.5"></label>
             <label><span>内环平动刚度 (N/m)</span><input type="number" id="adm-inner-kp-pos" min="1" step="20" value="800"></label>
             <label><span>内环转动刚度 (Nm/rad)</span><input type="number" id="adm-inner-kp-rot" min="0.5" step="1" value="24"></label>
             <label><span>手动平动阻尼 D_p (0=自动)</span><input type="number" id="adm-dpos" min="0" step="1" value="0"></label>

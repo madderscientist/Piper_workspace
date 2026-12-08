@@ -473,6 +473,24 @@ TEST(PiperXDriverCppTest, ControllerAdaptiveStiffnessStictionGripperAndWrenchLaw
     EXPECT_DOUBLE_EQ(arm.mit_out_->torque[joint], ctrl.gravity[joint] + ctrl.friction[joint]);
   }
 
+  // 指令速度参考非零时摩擦补偿（含静摩擦分支）按参考方向，为零时按测量速度与弹簧误差
+  arm.vel_[0] = -0.3;
+  MitTarget ref_vel_command = zero_gain_command;
+  ref_vel_command.velocity[0] = 0.3;
+  ctrl.mit(ref_vel_command);
+  ctrl.watchdog(false);
+  EXPECT_GT(ctrl.friction[0], 0.0);
+  ctrl.mit(zero_gain_command);
+  ctrl.watchdog(false);
+  EXPECT_LT(ctrl.friction[0], 0.0);
+  arm.vel_ = Vec6{};
+  MitTarget stiction_command = cmd;
+  stiction_command.position[0] = arm.pos_[0] - 0.1;
+  stiction_command.velocity[0] = 0.002;
+  ctrl.mit(stiction_command);
+  ctrl.watchdog(false);
+  EXPECT_GT(ctrl.friction[0], 0.0);
+
   // Task-space Cartesian MIT folds J_tip^T F_tip into 20 kHz FOC carrier and auto-derives damping from live tool_offset
   const Vec6 q_now{{arm.pos_[0], arm.pos_[1], arm.pos_[2], arm.pos_[3], arm.pos_[4], arm.pos_[5]}};
   Vec6 q_eff_now = q_now;
@@ -667,6 +685,40 @@ TEST(PiperXDriverCppTest, CartesianDecoupledDampingAndAdmittance) {
   EXPECT_NEAR(disp.cross(delta_p.normalized()).norm(), 0.0, 1e-9);
   EXPECT_NEAR((ctrl.admittance().ref_rotation() * r0.transpose() - Eigen::Matrix3d::Identity()).norm(), 0.0, 1e-9);
 
+  // 2a'. 参考加速度惯量前馈：Δτ = β·M(q)·q̈_ref，且 J·q̈_ref 复现导纳带限参考加速度
+  const auto replay_tau = [&](double gain) {
+    adm.accel_ff_gain = gain;
+    ctrl.set_admittance_config(adm);
+    ctrl.reset_admittance();
+    for (int k = 0; k < 10; ++k) {
+      now += 0.005;
+      ctrl.cartesian_mit(step_cmd);
+      ctrl.watchdog(false);
+    }
+    Eigen::Matrix<double, 6, 1> tau;
+    for (int i = 0; i < 6; ++i) {
+      tau(i) = arm.mit_out_->kp[i] * (arm.mit_out_->position[i] - q_now[i]) + arm.mit_out_->torque[i];
+    }
+    return tau;
+  };
+  const Eigen::Matrix<double, 6, 1> tau_ff_off = replay_tau(0.0);
+  const Eigen::Matrix<double, 6, 1> tau_ff_on = replay_tau(0.5);
+  Eigen::Matrix<double, 6, 1> acc_ref;
+  acc_ref << ctrl.admittance().ff_linear_acceleration(), ctrl.admittance().ff_angular_acceleration();
+  ASSERT_GT(acc_ref.norm(), 0.05);
+  const Mat6 m_arr = joint_mass_matrix(q_now);
+  const Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> m_q(&m_arr[0][0]);
+  const Eigen::Matrix<double, 6, 1> acc_realized =
+    j_mat * m_q.ldlt().solve((tau_ff_on - tau_ff_off) / 0.5);
+  EXPECT_LT((acc_realized - acc_ref).norm(), 0.05 * acc_ref.norm());
+
+  // 硬件 kd 速度目标 = 虚拟滑块速度前馈折算的关节速度（而非 0）
+  Eigen::Matrix<double, 6, 1> twist_ff;
+  twist_ff << ctrl.admittance().ff_linear_velocity(), ctrl.admittance().ff_angular_velocity();
+  ASSERT_GT(twist_ff.norm(), 1e-3);
+  const Eigen::Map<const Eigen::Matrix<double, 6, 1>> dq_sent(arm.mit_out_->velocity.data());
+  EXPECT_LT((j_mat * dq_sent - twist_ff).norm(), 0.05 * twist_ff.norm());
+
   // 2b. link6 系外力作用在 tool_offset 上（M_L6 = tool_off x F_L6）：力矩搬移后尖端净力矩为 0，仅沿力方向顺应
   ctrl.reset_admittance();
   const Eigen::Vector3d f_l6(3.0, -4.0, 2.0);
@@ -676,7 +728,7 @@ TEST(PiperXDriverCppTest, CartesianDecoupledDampingAndAdmittance) {
   const Eigen::Vector3d f_base_dir = (r0 * f_l6).normalized();
   for (int k = 0; k < 20; ++k) {
     now += 0.005;
-    ctrl.update_external_wrench(ext_l6, "link6", now);
+    ctrl.update_external_wrench(ext_l6, "link6", now, now);
     ctrl.cartesian_mit(hold_cmd);
     ctrl.watchdog(false);
   }
@@ -684,6 +736,16 @@ TEST(PiperXDriverCppTest, CartesianDecoupledDampingAndAdmittance) {
   EXPECT_GT(yield_disp.dot(f_base_dir), 0.002);
   EXPECT_NEAR(yield_disp.cross(f_base_dir).norm(), 0.0, 1e-9);
   EXPECT_NEAR(ctrl.admittance().ref_angular_velocity().norm(), 0.0, 1e-9);
+
+  // 同一接收时刻成批到达的多帧仍按消息时间戳间隔逐帧一阶低通
+  adm.wrench_lpf_hz = 25.0;
+  ctrl.set_admittance_config(adm);
+  for (int k = 1; k <= 5; ++k) {
+    ctrl.update_external_wrench(
+      Vec6{{10.0, 0.0, 0.0, 0.0, 0.0, 0.0}}, "link6", now + 0.001 * k, now);
+  }
+  EXPECT_NEAR(ctrl.external_wrench().wrench[0],
+    10.0 + (f_l6.x() - 10.0) * std::exp(-detail::kTwoPi * 25.0 * 0.005), 1e-9);
 
   // 2c. 力传感器超时后，外力自动清零安全退化
   now += 0.25;
@@ -762,10 +824,10 @@ TEST(PiperXDriverCppTest, CartesianDecoupledDampingAndAdmittance) {
     (ctrl.admittance().ref_position() - Eigen::Map<const Eigen::Vector3d>(p0.data())).normalized();
   EXPECT_LE(ctrl.admittance().ff_linear_velocity().dot(clamp_dir), 1e-12);
 
-  // tool_offset 变更时同步重置旧作用点滤波力矩（不再残留旧力臂产生的力矩）
+  // 滤波在 link6 系进行，tool_offset 变更后力臂搬移立即生效（不残留旧力臂产生的力矩）
   CartesianMitTarget offset_cmd = hold_cmd;
   offset_cmd.tool_offset = {{0.0, 0.0, 0.20}};
-  ctrl.update_external_wrench(Vec6{{10.0, 0.0, 0.0, 0.0, 0.0, 0.0}}, "link6", now);
+  ctrl.update_external_wrench(Vec6{{10.0, 0.0, 0.0, 0.0, 0.0, 0.0}}, "link6", now, now);
   now += 0.005;
   ctrl.cartesian_mit(offset_cmd);
   ctrl.watchdog(false);

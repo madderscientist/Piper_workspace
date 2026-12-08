@@ -511,6 +511,18 @@ def joint_inertias(
     )
 
 
+def joint_mass_matrix(
+    position: Sequence[float] | np.ndarray,
+    end_effector: str = 'teaching_handle',
+    mass_kg: float | None = None,
+    com_m: Sequence[float] | np.ndarray | None = None,
+    scales: Sequence[float] | np.ndarray = (1.0,) * 6,
+    inertia_tensor=None,
+) -> np.ndarray:
+    """Return the full 6x6 joint-space mass matrix M(q) from the native core; its diagonal equals joint_inertias()."""
+    return _cpp_core.joint_mass_matrix(position[:6], end_effector, mass_kg, com_m, scales, inertia_tensor)
+
+
 @lru_cache(maxsize=256)
 def _joint_inertias_cached(position, mass_kg, com_m, scales, eff_t):
     if _cpp_core is not None:
@@ -1020,6 +1032,22 @@ class ArmGravityModel:
         scales = tuple(self.joint(i + 1).scale or 1.0 for i in range(6))
         body = self.effector_body(mass_kg, com_m, end_effector)
         return joint_inertias(
+            q_eff, end_effector=end_effector, mass_kg=body.mass_kg, com_m=body.com_m,
+            scales=scales, inertia_tensor=body.inertia,
+        )
+
+    def mass_matrix(
+        self,
+        position: Sequence[float] | np.ndarray,
+        end_effector: str = 'teaching_handle',
+        mass_kg: float | None = None,
+        com_m: Sequence[float] | np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Return the full 6x6 joint-space mass matrix with the same calibrated scaling as inertias()."""
+        q_eff = tuple(float(position[i]) + self.joint(i + 1).angle_offset for i in range(6))
+        scales = tuple(self.joint(i + 1).scale or 1.0 for i in range(6))
+        body = self.effector_body(mass_kg, com_m, end_effector)
+        return joint_mass_matrix(
             q_eff, end_effector=end_effector, mass_kg=body.mass_kg, com_m=body.com_m,
             scales=scales, inertia_tensor=body.inertia,
         )

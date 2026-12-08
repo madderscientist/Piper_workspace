@@ -166,10 +166,10 @@ $$
 
 - **双话题互斥接管与统一超时回退**：两者共享 `0.2 s` 看门狗计时窗口，最新收到哪一路目标即立即生效并清空另一路目标，无需切换驱动模式；超时未收到新目标时统一回退至当前实测姿态重力支撑并自动重置导纳状态。
 - **200 Hz 内环频率分频 + 任务空间分块解耦阻尼**：当 `cartesian_mit_target` 生效时，`Controller::compute_cartesian_mit` 每个 `5 ms` 周期读取最新关节位置/速度反馈，按消息携带的实时 `tool_offset`（**相对于最后一个关节 J6 输出法兰端面中心**、在驱动 `link6` 坐标系下的 `[x, y, z] m`）计算正运动学与基座系 $6 \times 6$ 几何雅可比 $J(q, r_{\text{tool}})$：
-  - **20 kHz 高通电机 ESC 阻尼**：对质量归一化刚度 $M^{-1/2} K_q M^{-1/2}$ 做特征分解，按高通权重 $w_{\text{hf}} = \omega^2 / (\omega^2 + 22^2)$ 仅把 $>22\text{ rad/s}$ 的腕部高频模态与 `10 ms` CAN 延迟负阻尼交给电机硬件 `kd`，避免低频主运动被关节空间对角阻尼拉偏；
+  - **20 kHz 高通电机 ESC 阻尼**：对质量归一化刚度 $M^{-1/2} K_q M^{-1/2}$ 做特征分解，按高通权重 $w_{\text{hf}} = \omega^2 / (\omega^2 + 22^2)$ 仅把 $>22\text{ rad/s}$ 的腕部高频模态与 `10 ms` CAN 延迟负阻尼交给电机硬件 `kd`，避免低频主运动被关节空间对角阻尼拉偏；导纳开启时 MIT 速度目标为虚拟滑块速度前馈经阻尼最小二乘折算的关节速度 $\dot q_{\text{ref}} = J^{+}[v_{\text{ff}};\omega_{\text{ff}}]$，硬件 `kd` 只阻尼相对参考的偏差；
   - **200 Hz 任务空间分块解耦阻尼（$3\times 3$ 闭式解析降维）**：平动块与转动块独立由移动度矩阵 $A_{vv} = J_v M^{-1} J_v^T$、$A_{\omega\omega} = J_\omega M^{-1} J_\omega^T$ 构造 $3\times 3$ 对称阵 $G_b = D_b^{1/2} A_{bb} D_b^{1/2}$，经闭式特征分解按 `22 s⁻¹` 速率上限逐模态裁剪，与弹簧力合并后单次投影 $\tau_{\text{raw}} = J^T(\mathcal{F}_{\text{spring}} - \mathcal{F}_{\text{damp}})$，在机器精度内严格保持半正定无源与零平转耦合；
   - **载波守恒折合**：将 $\tau_{\text{cart}}$ 守恒折合进整数量化步长的正载波刚度 $k_{p,\text{foc}, i} = m_i \cdot \text{MIT\_KP\_LSB}_i$（确保电机驱动器内部 ~20 kHz 位置/速度环激活且零量化漂移，跳过关节自适应刚度 $s_a$，静摩擦破除按完整关节弹簧总力矩驱动），再经 `send_mit` 叠加重力与摩擦补偿编码为标准 `0x151 + 0x15A..0x15F` MIT CAN 报文下发。
-- **200 Hz 合并外环各向同性导纳（可选，默认关闭）**：当 ROS 参数 `admittance_enabled:=true` 时，驱动在同一 200 Hz 周期内先经 `CartesianAdmittance::step` 运行 6 维标量各向同性解耦导纳（订阅 `admittance_wrench_topic`，默认 `wrench_stamped`，兼容 `link6` / `base_link` / `wrench_sensor` 帧，自动按 `tool_offset` 做力臂搬移并施加一阶低通、各向同性范数死区、速度限幅、防 windup 滞后钳位与断流安全退化），输出参考位姿 $(p_{\text{ref}}, R_{\text{ref}})$ 与高刚度跟踪目标给上述内环执行，使自由空间移动方向与外力顺应方向严格各向同性且无平转耦合。常用动态参数：`admittance_enabled`、`admittance_mass_kg`（`2.0`）、`admittance_inertia_kgm2`（`0.06`）、`admittance_damping_ratio`（`0.95`）、`admittance_inner_kp_pos`（`800.0`）、`admittance_inner_kp_rot`（`24.0`）、`admittance_wrench_lpf_hz`（`25.0`）、`admittance_force_deadzone_n`（`0.35`）、`admittance_torque_deadzone_nm`（`0.02`）、`admittance_max_vel_mps`（`0.5`）、`admittance_max_omega_radps`（`2.0`）、`admittance_max_pos_lag_m`（`0.05`）、`admittance_max_rot_lag_rad`（`0.35`）、`admittance_wrench_timeout_s`（`0.1`）。
+- **200 Hz 合并外环各向同性导纳（可选，默认关闭）**：当 ROS 参数 `admittance_enabled:=true` 时，驱动在同一 200 Hz 周期内先经 `CartesianAdmittance::step` 运行 6 维标量各向同性解耦导纳（订阅 `admittance_wrench_topic`，默认 `wrench_stamped`，兼容 `link6` / `base_link` / `wrench_sensor` 帧，先按消息时间戳在传感器原始速率上逐帧一阶低通（抽样前抗混叠），再自动按 `tool_offset` 做力臂搬移并施加各向同性范数死区、速度限幅、防 windup 滞后钳位与断流安全退化），输出参考位姿 $(p_{\text{ref}}, R_{\text{ref}})$ 与高刚度跟踪目标给上述内环执行，使自由空间移动方向与外力顺应方向严格各向同性且无平转耦合。常用动态参数：`admittance_enabled`、`admittance_mass_kg`（`2.0`）、`admittance_inertia_kgm2`（`0.06`）、`admittance_damping_ratio`（`0.95`）、`admittance_inner_kp_pos`（`800.0`）、`admittance_inner_kp_rot`（`24.0`）、`admittance_accel_ff_gain`（`0.5`，参考加速度惯量前馈比例 $\tau \mathrel{+}= \beta M(q) J^{-1} a_{\text{ff}}$，`0` 关闭）、`admittance_wrench_lpf_hz`（`25.0`）、`admittance_force_deadzone_n`（`0.35`）、`admittance_torque_deadzone_nm`（`0.02`）、`admittance_max_vel_mps`（`0.5`）、`admittance_max_omega_radps`（`2.0`）、`admittance_max_pos_lag_m`（`0.05`）、`admittance_max_rot_lag_rad`（`0.35`）、`admittance_wrench_timeout_s`（`0.1`）。
 
 ---
 
@@ -260,7 +260,7 @@ $$
 
 `friction_config` 和 `gravity_config` 支持绝对路径或相对于臂文件实际所在目录的路径（先解析软链接），不依赖启动命令的当前目录。示范使用 `../calibration/arm_1_friction.yaml` 这样的相对路径。运行时向标定工具提供解析后的绝对路径，保存机械臂配置时保留 YAML 中原有的路径写法。
 
-每轮控制周期，驱动读取当前六轴实测关节角 $q_{1..6}$ 与实测角速度 $\dot{q}_{1..6}$，调用 `ArmFrictionModel.torques(q, dq)` 计算六轴摩擦力矩 $f_i(q_i, \dot{q}_i)$（含 Stribeck 干摩擦、粘滞阻尼、方向相关的周期性啮合摩擦调制 $\tau_{\text{mod}}$ 以及方向无关的齿槽转矩 $\tau_{\text{cog}}$）。
+每轮控制周期，驱动读取当前六轴实测关节角 $q_{1..6}$ 与实测角速度 $\dot{q}_{1..6}$，调用 `ArmFrictionModel.torques(q, dq)` 计算六轴摩擦力矩 $f_i(q_i, \dot{q}_i)$（含 Stribeck 干摩擦、粘滞阻尼、方向相关的周期性啮合摩擦调制 $\tau_{\text{mod}}$ 以及方向无关的齿槽转矩 $\tau_{\text{cog}}$）。关节 MIT 与末端笛卡尔 MIT 下，若某关节下发的 MIT 速度参考非零，则以参考速度代替实测 $\dot{q}_i$ 计算，静摩擦分支也只由参考速度驱动、不再取弹簧/软件力矩（前馈，避免速度测量噪声、微振与延迟反馈力矩导致补偿反复换向自激）；参考为零时仍用实测速度与弹簧误差。
 
 - **静摩擦死区克服（Breakaway Stiction Feedforward）**：
   针对位置跟踪时的静摩擦死区 $2\tau_f / k_p$，以跟踪位置误差 $e_i = q_{\text{cmd}, i} - q_i$ 为主、阶梯保持时长还原的目标速度 $\dot{q}_{\text{target}, i}$ 为辅构造平滑破静驱动：

@@ -44,6 +44,14 @@ Vec6 gravity_torques(
   std::optional<double> mass_kg = std::nullopt,
   std::optional<Vec3> com_m = std::nullopt);
 
+Mat6 joint_mass_matrix(
+  const Vec6 & position,
+  const std::string & end_effector = "teaching_handle",
+  std::optional<double> mass_kg = std::nullopt,
+  std::optional<Vec3> com_m = std::nullopt,
+  const Vec6 & scales = {{1.0, 1.0, 1.0, 1.0, 1.0, 1.0}},
+  std::optional<Mat3> inertia_tensor = std::nullopt);
+
 Vec6 joint_inertias(
   const Vec6 & position,
   const std::string & end_effector = "teaching_handle",
@@ -105,6 +113,12 @@ struct ArmGravityModel {
 
   Vec6 torques(
     const Vec6 & position,
+    std::optional<double> mass_kg = std::nullopt,
+    std::optional<Vec3> com_m = std::nullopt) const;
+
+  Mat6 mass_matrix(
+    const Vec6 & position,
+    const std::string & end_effector = "teaching_handle",
     std::optional<double> mass_kg = std::nullopt,
     std::optional<Vec3> com_m = std::nullopt) const;
 

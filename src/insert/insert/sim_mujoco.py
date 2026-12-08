@@ -17,7 +17,7 @@ import numpy as np
 
 from piper_x_driver.configuration import ArmConfig, FleetConfig, default_config_path
 from piper_x_driver.friction import ArmFrictionModel
-from piper_x_driver.gravity import ArmGravityModel, geometric_jacobian
+from piper_x_driver.gravity import ArmGravityModel, geometric_jacobian, joint_mass_matrix
 from piper_x_driver.protocol import MAX_GRAVITY_OFFSET, MIT_KD_LSB, MIT_KP_LSB, MIT_POSITION_LIMIT
 
 from .policy import (
@@ -49,6 +49,7 @@ from .policy import (
 )
 
 SHAPES = ('triangle', 'square', 'pentagon', 'hexagon', 'l', 'circle')
+DAMPING_VEL_LPF_HZ = 10.0
 DEFAULT_Q_INSERTED: tuple[float, ...] = (
     -1.316,
     math.radians(107.0),
@@ -489,6 +490,7 @@ class PiperWrenchInsertSim:
         admittance_wrench_lpf_hz: float = 25.0,
         admittance_force_deadzone_n: float = 0.35,
         admittance_torque_deadzone_nm: float = 0.02,
+        admittance_accel_ff_gain: float = 0.5,
     ) -> None:
         self.fleet = FleetConfig(Path(config_file) if config_file else default_config_path())
         self.arm_cfg: ArmConfig = self.fleet.arm(arm_id)
@@ -515,10 +517,13 @@ class PiperWrenchInsertSim:
         self.admittance_wrench_lpf_hz = float(admittance_wrench_lpf_hz)
         self.admittance_force_deadzone_n = float(admittance_force_deadzone_n)
         self.admittance_torque_deadzone_nm = float(admittance_torque_deadzone_nm)
+        self.admittance_accel_ff_gain = float(admittance_accel_ff_gain)
         self._adm_p_ref: np.ndarray | None = None
         self._adm_q_ref: np.ndarray | None = None
         self._adm_v_ref = np.zeros(3, dtype=np.float64)
         self._adm_w_ref = np.zeros(3, dtype=np.float64)
+        self._adm_ff_s1 = np.zeros(6, dtype=np.float64)
+        self._adm_ff_out = np.zeros(6, dtype=np.float64)
         self._adm_f_filt: np.ndarray | None = None
         self._adm_tau_filt: np.ndarray | None = None
         self.base_kp = np.asarray(kp_override if kp_override is not None else self.arm_cfg.kp, dtype=np.float64)
@@ -559,6 +564,8 @@ class PiperWrenchInsertSim:
         self._latched_cart_tau = np.zeros(6, dtype=np.float64)
         self._latched_foc_kp = np.zeros(6, dtype=np.float64)
         self._latched_foc_pos = np.array(self.q_inserted, dtype=np.float64)
+        self._latched_dq_ff = np.zeros(6, dtype=np.float64)
+        self._damping_dq = np.zeros(6, dtype=np.float64)
         _, self._latched_joint_kd = resolve_cartesian_damping(
             self.q_inserted, self.cartesian_kp,
             tip_offset_m=self.scene_cfg.tip_offset_m, gravity_model=self.gravity_model,
@@ -678,8 +685,18 @@ class PiperWrenchInsertSim:
         self._adm_q_ref = None
         self._adm_v_ref = np.zeros(3, dtype=np.float64)
         self._adm_w_ref = np.zeros(3, dtype=np.float64)
+        self._adm_ff_s1 = np.zeros(6, dtype=np.float64)
+        self._adm_ff_out = np.zeros(6, dtype=np.float64)
         self._adm_f_filt = None
         self._adm_tau_filt = None
+
+    def _auto_vel_ff_cutoff_hz(self, inner_kp: float, eff_inertia: float) -> float:
+        """Mirror piper_x_driver::auto_vel_ff_cutoff_hz."""
+        lpf = self.admittance_wrench_lpf_hz
+        tau_w = 1.0 / (2.0 * math.pi * lpf) if lpf > 0.0 else 0.0
+        f_delay = 1.0 / (4.0 * math.pi * max(0.021 + tau_w, 1e-3))
+        omega_in = min(math.sqrt(max(inner_kp, 0.0) / max(eff_inertia, 1e-4)), 22.0)
+        return max(0.0, min(f_delay, 0.8 * omega_in / (2.0 * math.pi)))
 
     @staticmethod
     def _norm_deadzone(vec: np.ndarray, dz: float) -> np.ndarray:
@@ -695,7 +712,9 @@ class PiperWrenchInsertSim:
         q_meas: np.ndarray,
         offset_link6: tuple[float, float, float],
         dt: float,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        m_eff: float,
+        i_eff: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Mirror piper_x_driver::CartesianAdmittance::step at inner_control_hz."""
         assert self.cmd_p_b is not None and self.cmd_q_bt is not None
         if self._adm_p_ref is None or self._adm_q_ref is None:
@@ -703,6 +722,8 @@ class PiperWrenchInsertSim:
             self._adm_q_ref = canonical_quat(q_curr)
             self._adm_v_ref[:] = 0.0
             self._adm_w_ref[:] = 0.0
+            self._adm_ff_s1[:] = 0.0
+            self._adm_ff_out[:] = 0.0
 
         # Transform compensated sensor wrench (at paxini_ft_site) to tip offset in base_link
         comp_s = self.compensated_paxini_wrench_sensor_frame()
@@ -768,9 +789,8 @@ class PiperWrenchInsertSim:
         if lag_n > 0.05:
             dir_p = lag / lag_n
             self._adm_p_ref = p_curr + dir_p * 0.05
-            v_out = float(np.dot(self._adm_v_ref, dir_p))
-            if v_out > 0.0:
-                self._adm_v_ref = self._adm_v_ref - v_out * dir_p
+            for vec in (self._adm_v_ref, self._adm_ff_s1[:3], self._adm_ff_out[:3]):
+                vec -= max(float(np.dot(vec, dir_p)), 0.0) * dir_p
 
         rot_lag = quat_rotvec(quat_mul(self._adm_q_ref, quat_inv(q_curr)))
         rot_n = float(np.linalg.norm(rot_lag))
@@ -778,15 +798,24 @@ class PiperWrenchInsertSim:
             dir_r = rot_lag / rot_n
             dq_cap = np.array([math.cos(0.5 * 0.35), *(dir_r * math.sin(0.5 * 0.35))], dtype=np.float64)
             self._adm_q_ref = canonical_quat(quat_mul(dq_cap, q_curr))
-            w_out = float(np.dot(self._adm_w_ref, dir_r))
-            if w_out > 0.0:
-                self._adm_w_ref = self._adm_w_ref - w_out * dir_r
+            for vec in (self._adm_w_ref, self._adm_ff_s1[3:], self._adm_ff_out[3:]):
+                vec -= max(float(np.dot(vec, dir_r)), 0.0) * dir_r
 
         inner_kp = np.array([
             *(max(self.admittance_inner_kp_pos, float(self.cartesian_kp[i])) for i in range(3)),
             *(max(self.admittance_inner_kp_rot, float(self.cartesian_kp[3 + i])) for i in range(3)),
         ], dtype=np.float64)
-        return self._adm_p_ref, self._adm_q_ref, inner_kp
+
+        # Second-order velocity feedforward filter; its analytic derivative is the band-limited reference acceleration
+        fc = np.repeat([
+            self._auto_vel_ff_cutoff_hz(float(np.mean(inner_kp[:3])), m_eff),
+            self._auto_vel_ff_cutoff_hz(float(np.mean(inner_kp[3:])), i_eff),
+        ], 3)
+        alpha = 1.0 - np.exp(-2.0 * math.pi * fc * dt)
+        self._adm_ff_s1 += alpha * (np.concatenate([self._adm_v_ref, self._adm_w_ref]) - self._adm_ff_s1)
+        self._adm_ff_out += alpha * (self._adm_ff_s1 - self._adm_ff_out)
+        acc_ff = 2.0 * math.pi * fc * (self._adm_ff_s1 - self._adm_ff_out)
+        return self._adm_p_ref, self._adm_q_ref, inner_kp, acc_ff
 
     def compute_joint_torques(self, *, update_inner_loop: bool = True) -> np.ndarray:
         """Compute 6-joint actuator torques via either joint-space MIT PD or Cartesian tip impedance."""
@@ -817,24 +846,42 @@ class PiperWrenchInsertSim:
                 p_bt, q_bt = forward_tip_pose(
                     q_meas, tip_offset_m=offset_gripper, gravity_model=self.gravity_model,
                 )
-                if self.admittance_enabled:
-                    p_des, q_des, eff_kp = self._step_admittance(
-                        p_bt, q_bt, q_meas, offset_link6, 1.0 / float(self.inner_control_hz),
-                    )
-                else:
-                    p_des, q_des, eff_kp = self.cmd_p_b, self.cmd_q_bt, self.cartesian_kp
                 j_b = (
                     geometric_jacobian(q_meas, tool_offset_m=offset_link6, frame='base_link')
                     if self.gravity_model is None
                     else self.gravity_model.jacobian(q_meas, tool_offset_m=offset_link6, frame='base_link')
                 )
+                tau_ff = np.zeros(6, dtype=np.float64)
+                dq_ff = np.zeros(6, dtype=np.float64)
+                if self.admittance_enabled:
+                    m_hat = (
+                        joint_mass_matrix(q_meas)
+                        if self.gravity_model is None
+                        else self.gravity_model.mass_matrix(q_meas)
+                    )
+                    inv_m = 1.0 / np.maximum(np.diag(m_hat), 1e-6)
+                    m_eff = float(np.clip(3.0 / np.sum(j_b[:3] ** 2 * inv_m), 0.4, 8.0))
+                    i_eff = float(np.clip(3.0 / np.sum(j_b[3:] ** 2 * inv_m), 0.005, 0.5))
+                    p_des, q_des, eff_kp, acc_ff = self._step_admittance(
+                        p_bt, q_bt, q_meas, offset_link6, 1.0 / float(self.inner_control_hz), m_eff, i_eff,
+                    )
+                    jjt = j_b @ j_b.T + 1e-4 * np.eye(6)
+                    dq_ff = j_b.T @ np.linalg.solve(jjt, self._adm_ff_out)
+                    if self.admittance_accel_ff_gain > 0.0:
+                        tau_ff = self.admittance_accel_ff_gain * (m_hat @ (j_b.T @ np.linalg.solve(jjt, acc_ff)))
+                else:
+                    p_des, q_des, eff_kp = self.cmd_p_b, self.cmd_q_bt, self.cartesian_kp
                 e_p = p_des - p_bt
                 e_r = quat_rotvec(quat_mul(q_des, quat_inv(q_bt)))
                 can_kd, self._latched_joint_kd = resolve_cartesian_damping(
                     q_meas, eff_kp,
                     tip_offset_m=offset_gripper, gravity_model=self.gravity_model,
                 )
-                tau_cart = j_b.T @ (eff_kp * np.concatenate([e_p, e_r])) - can_kd @ dq_meas
+                # Mirrors piper_x_driver kDampingVelLpfHz: software damping uses 10 Hz low-passed measured velocity
+                a_d = 1.0 - math.exp(-2.0 * math.pi * DAMPING_VEL_LPF_HZ / float(self.inner_control_hz))
+                self._damping_dq += a_d * (dq_meas - self._damping_dq)
+                tau_cart = j_b.T @ (eff_kp * np.concatenate([e_p, e_r])) - can_kd @ (self._damping_dq - dq_ff) + tau_ff
+                self._latched_dq_ff = dq_ff
                 if np.any(eff_kp > 0.0):
                     kp_foc = np.asarray(CARTESIAN_CARRIER_LSB_MULT, dtype=np.float64) * np.asarray(MIT_KP_LSB, dtype=np.float64)
                     dq_fold = np.clip(tau_cart / kp_foc, -0.8, 0.8)
@@ -849,7 +896,7 @@ class PiperWrenchInsertSim:
                 g_vec
                 + self._latched_foc_kp * (self._latched_foc_pos - q_true)
                 + self._latched_cart_tau
-                - self._latched_joint_kd * dq_true
+                - self._latched_joint_kd * (dq_true - self._latched_dq_ff)
             )
 
         pos_err = self.cmd_q - q_meas
@@ -906,6 +953,8 @@ class PiperWrenchInsertSim:
         self.cmd_q_bt = q_start_bt.copy()
         self._latched_cart_tau.fill(0.0)
         self._latched_foc_kp.fill(0.0)
+        self._latched_dq_ff.fill(0.0)
+        self._damping_dq.fill(0.0)
         self._latched_foc_pos = np.array(q_start, dtype=np.float64)
         self._fb_delay_buf = deque(
             [(np.array(q_start, dtype=np.float64), np.zeros(6, dtype=np.float64))] * (self.can_delay_substeps + 1),

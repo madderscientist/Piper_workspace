@@ -40,6 +40,7 @@ ADMITTANCE_FLOAT_PARAMS = (
     'admittance_inner_kp_pos',
     'admittance_inner_kp_rot',
     'admittance_vel_ff_lpf_hz',
+    'admittance_accel_ff_gain',
     'admittance_wrench_lpf_hz',
     'admittance_force_deadzone_n',
     'admittance_torque_deadzone_nm',

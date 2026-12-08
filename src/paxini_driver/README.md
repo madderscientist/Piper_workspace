@@ -72,8 +72,9 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 正常采集及重连成功不打印 INFO；通信异常及数据断流才报警，同一异常持续期间只报一次，
 恢复收到有效六维力后重置告警。`stream_timeout_sec` 默认 1 秒，仅用于断流告警。
 
-- 发布 `wrench_raw_stamped`：未经零偏、重力补偿或滤波的传感器六维读数（`frame_id = wrench_sensor`）。
-- 发布 `wrench_stamped`：按已加载参数（离线工具标定 + 运行时负载清零）补偿后的六维力，单位 N / Nm。默认由 `config/px6d.yaml` 中的 `output_frame: link6`、`sensor_offset_m: [0, 0, 0.0315]`（PX6D-75A 工具侧载荷参考面）、`reference_offset_m: [0, 0, 0]` 自动搬移至 `link6` 法兰中心（也可设为 `base_link` 或 `sensor`）。
+- 任一轴超过满量程 200% 的帧（饱和或错位坏帧）直接丢弃，两个力话题均不发布，并在 `sensor_status` 置 `overload_warning`。
+- 发布 `wrench_raw_stamped`：未经零偏、重力补偿或滤波的传感器六维读数（`frame_id = wrench_sensor`）；仅在有订阅者时发布。
+- 发布 `wrench_stamped`：按已加载参数（离线工具标定 + 运行时负载清零）补偿后的六维力，单位 N / Nm；默认不滤波（`filter_mode: none`），滤波由下游自行决定。默认由 `config/px6d.yaml` 中的 `output_frame: link6`、`sensor_offset_m: [0, 0, 0.0315]`（PX6D-75A 工具侧载荷参考面）、`reference_offset_m: [0, 0, 0]` 自动搬移至 `link6` 法兰中心（也可设为 `base_link` 或 `sensor`）。
 - 发布 `sensor_status`：连接、固件版本、实际 `rx_hz`、参考系配置、已加载工具参数、运行时负载清零参数（`payload_mass_kg`、`payload_com_m`、`runtime_tare_offset`）与拟合质量。
 - 订阅 `joint_states_feedback`：取得实际姿态，用于计算工具重力与负载重力。
 - `reload_config`（`std_srvs/srv/Trigger`）：重新读取 `calibration_file` 中的零偏、质量和重心，

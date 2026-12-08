@@ -389,7 +389,7 @@ Vec6 gravity_torques(
   return out;
 }
 
-Vec6 joint_inertias(
+Mat6 joint_mass_matrix(
   const Vec6 & position,
   const std::string & end_effector,
   std::optional<double> mass_kg,
@@ -419,35 +419,44 @@ Vec6 joint_inertias(
     eff_i = terminal_body("teaching_handle").inertia;
   }
   const auto fk = fast_fk(position, c6);
-  std::array<double, 7> masses{};
-  for (int i = 0; i < 6; ++i) {
-    masses[i] = def_masses[i];
+  using RowMat3 = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
+  Eigen::Matrix<double, 6, 6> m = Eigen::Matrix<double, 6, 6>::Zero();
+  for (int k = 0; k < 7; ++k) {
+    const Eigen::Map<const Eigen::Vector3d> c(fk.centers[k].data());
+    const Eigen::Map<const RowMat3> r(&fk.rots[k][0][0]);
+    const Eigen::Map<const RowMat3> i_local(&((k < 6) ? chain_inertias[k] : eff_i)[0][0]);
+    Eigen::Matrix<double, 3, 6> jv = Eigen::Matrix<double, 3, 6>::Zero();
+    Eigen::Matrix<double, 3, 6> jw = Eigen::Matrix<double, 3, 6>::Zero();
+    for (int j = 0; j <= std::min(k, 5); ++j) {
+      const Eigen::Map<const Eigen::Vector3d> z(fk.axes[j].data());
+      const Eigen::Map<const Eigen::Vector3d> o(fk.origins[j].data());
+      jv.col(j) = z.cross(c - o);
+      jw.col(j) = z;
+    }
+    const double mass_k = (k < 6) ? def_masses[k] : m6;
+    m += mass_k * jv.transpose() * jv + jw.transpose() * (r * i_local * r.transpose()) * jw;
   }
-  masses[6] = m6;
+  Mat6 out{};
+  for (int i = 0; i < 6; ++i) {
+    for (int j = 0; j < 6; ++j) {
+      out[i][j] = std::sqrt(scales[i] * scales[j]) * m(i, j);
+    }
+  }
+  return out;
+}
+
+Vec6 joint_inertias(
+  const Vec6 & position,
+  const std::string & end_effector,
+  std::optional<double> mass_kg,
+  std::optional<Vec3> com_m,
+  const Vec6 & scales,
+  std::optional<Mat3> inertia_tensor)
+{
+  const Mat6 m = joint_mass_matrix(position, end_effector, mass_kg, com_m, scales, inertia_tensor);
   Vec6 out{};
   for (int j = 0; j < 6; ++j) {
-    const double zx = fk.axes[j][0], zy = fk.axes[j][1], zz = fk.axes[j][2];
-    const double ox = fk.origins[j][0], oy = fk.origins[j][1], oz = fk.origins[j][2];
-    double total_j = 0.0;
-    for (int k = j; k < 7; ++k) {
-      const double rx = fk.centers[k][0] - ox;
-      const double ry = fk.centers[k][1] - oy;
-      const double rz = fk.centers[k][2] - oz;
-      const double vx = zy * rz - zz * ry;
-      const double vy = zz * rx - zx * rz;
-      const double vz = zx * ry - zy * rx;
-      const auto & rk = fk.rots[k];
-      const double lx = rk[0][0] * zx + rk[1][0] * zy + rk[2][0] * zz;
-      const double ly = rk[0][1] * zx + rk[1][1] * zy + rk[2][1] * zz;
-      const double lz = rk[0][2] * zx + rk[1][2] * zy + rk[2][2] * zz;
-      const Mat3 & tk = (k < 6) ? chain_inertias[k] : eff_i;
-      const double rot_part =
-        lx * (tk[0][0] * lx + tk[0][1] * ly + tk[0][2] * lz) +
-        ly * (tk[1][0] * lx + tk[1][1] * ly + tk[1][2] * lz) +
-        lz * (tk[2][0] * lx + tk[2][1] * ly + tk[2][2] * lz);
-      total_j += masses[k] * (vx * vx + vy * vy + vz * vz) + rot_part;
-    }
-    out[j] = scales[j] * total_j;
+    out[j] = m[j][j];
   }
   return out;
 }
@@ -819,7 +828,7 @@ Vec6 ArmGravityModel::torques(
   return out;
 }
 
-Vec6 ArmGravityModel::inertias(
+Mat6 ArmGravityModel::mass_matrix(
   const Vec6 & position,
   const std::string & end_effector,
   std::optional<double> mass_kg,
@@ -833,7 +842,21 @@ Vec6 ArmGravityModel::inertias(
     scales[i] = (jm.scale != 0.0) ? jm.scale : 1.0;
   }
   const RigidBody body = effector_body(mass_kg, com_m, end_effector);
-  return joint_inertias(q_eff, end_effector, body.mass_kg, body.com_m, scales, body.inertia);
+  return joint_mass_matrix(q_eff, end_effector, body.mass_kg, body.com_m, scales, body.inertia);
+}
+
+Vec6 ArmGravityModel::inertias(
+  const Vec6 & position,
+  const std::string & end_effector,
+  std::optional<double> mass_kg,
+  std::optional<Vec3> com_m) const
+{
+  const Mat6 m = mass_matrix(position, end_effector, mass_kg, com_m);
+  Vec6 out{};
+  for (int j = 0; j < 6; ++j) {
+    out[j] = m[j][j];
+  }
+  return out;
 }
 
 Mat6 ArmGravityModel::jacobian(

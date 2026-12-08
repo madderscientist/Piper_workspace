@@ -635,6 +635,10 @@ void PaxiniDriverNode::process_event(const ProtocolEvent & ev, double now_sec) {
     }
 
     if (ev.wrench.has_value() && ev.wrench->is_finite()) {
+      overload_warning_ = ev.wrench->exceeds_overload_alarm(model_);
+    }
+    // 超过满量程 200% 的帧（饱和或伪帧头碰巧通过 CRC8 的错位帧）不可信，丢弃
+    if (ev.wrench.has_value() && ev.wrench->is_finite() && !overload_warning_) {
       const WrenchSample & raw = *ev.wrench;
       latest_raw_ = raw;
       last_wrench_time_ = now_sec;
@@ -658,7 +662,6 @@ void PaxiniDriverNode::process_event(const ProtocolEvent & ev, double now_sec) {
       }
       const WrenchSample filtered = filter_.apply(transformed);
       latest_wrench_ = filtered;
-      overload_warning_ = raw.exceeds_overload_alarm(model_);
       ++sample_count_;
       rate_tracker_.mark(now_sec);
       wrench_to_pub = filtered;

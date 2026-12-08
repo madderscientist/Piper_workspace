@@ -122,7 +122,8 @@ public:
   void cartesian_mit(const CartesianMitTarget & command);
   void release_mit();
   void gripper(double width, double effort);
-  void update_external_wrench(  const Vec6 & wrench, std::string_view frame_id, double now_s) noexcept;
+  void update_external_wrench(
+    const Vec6 & wrench, std::string_view frame_id, double stamp_s, double now_s) noexcept;
   void set_admittance_config(const CartesianAdmittanceConfig & cfg) noexcept;
   void reset_admittance() noexcept { admittance_.reset(); }
   const CartesianAdmittance & admittance() const noexcept { return admittance_; }
@@ -217,6 +218,9 @@ private:
   std::optional<double> vel_updated_;
   CartesianAdmittance admittance_;
   ExternalWrenchSample external_wrench_;
+  double wrench_stamp_{0.0};
+  Vec6 damping_dq_{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  double damping_dq_time_{0.0};
   bool gripper_assist_active_{false};
   std::optional<double> gripper_received_;
   mutable std::optional<Vec6> cached_auto_kd_kp_;

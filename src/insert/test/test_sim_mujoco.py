@@ -27,6 +27,16 @@ def test_wrench_urdf_fk_and_paxini_sensor_zero_moment_transport():
         assert sim.data.site_xpos[sim.ft_site_id] == pytest.approx(t_ft_sdk[:3, 3], abs=1e-7)
         assert sim.data.site_xmat[sim.ft_site_id].reshape(3, 3) == pytest.approx(t_ft_sdk[:3, :3], abs=1e-7)
 
+        # Driver full mass matrix (incl. off-diagonal coupling used by the inertia feedforward) matches MuJoCo
+        nv = sim.model.nv
+        m_mj = np.zeros((nv, nv))
+        for i in range(nv):
+            col = np.zeros(nv)
+            mujoco.mj_mulM(sim.model, sim.data, col, np.eye(nv)[i])
+            m_mj[:, i] = col
+        m_drv = sim.gravity_model.mass_matrix(q)
+        assert np.linalg.norm(m_drv - m_mj[:6, :6]) < 0.05 * np.linalg.norm(m_mj[:6, :6])
+
     # 2. Verify dynamic downstream gravity elimination and pure-force zero-moment transport at the default 22 cm tip
     sim.reset_episode(initial_offset_h=(0.0, 0.0, 0.025), tare_at_start=False)
     plug_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_BODY, 'grasped_plug')
@@ -133,7 +143,8 @@ def test_merged_admittance_improves_free_space_straightness_and_contact_insertio
         )
         sim.reset_episode(initial_offset_h=(0.0, 0.0, 0.05), tare_at_start=False)
         p0, q0 = sim.true_tip_pose_in_base()
-        delta = np.array([0.025, -0.020, 0.025], dtype=np.float64)
+        # Direction keeps J4 off its limit (the +z variant drives J4 into +1.553 rad and measures the limit, not coupling)
+        delta = np.array([-0.025, 0.020, -0.025], dtype=np.float64)
         u = delta / np.linalg.norm(delta)
         sim.cmd_p_b = p0 + delta
         sim.cmd_q_bt = q0.copy()
@@ -170,7 +181,8 @@ def test_merged_admittance_improves_free_space_straightness_and_contact_insertio
         initial_offset_h=(0.005, -0.004, 0.008),
         initial_rotvec_h=(math.radians(2.0), math.radians(-1.5), math.radians(2.5)),
     )
+    # Motor kd tracks the joint-mapped reference velocity instead of 0, so joint-space damping no longer drags tilt
     assert rep['succeeded']
-    assert rep['final_tilt_deg'] < 2.5
-    assert rep['max_depth_mm'] >= 14.5
+    assert rep['final_tilt_deg'] < 1.2
+    assert rep['max_depth_mm'] >= 17.0
     assert rep['max_force_n'] < 6.0

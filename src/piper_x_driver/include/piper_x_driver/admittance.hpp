@@ -82,7 +82,8 @@ struct CartesianAdmittanceConfig {
   double inner_kp_pos{800.0};     // 开启导纳时的内环平动跟踪刚度 (N/m)
   double inner_kp_rot{24.0};      // 开启导纳时的内环转动跟踪刚度 (Nm/rad)
   double vel_ff_lpf_hz{0.0};      // 速度前馈二阶低通截止 (Hz)：0=按延迟自动推导，<0=关闭，>0=手动指定
-  double wrench_lpf_hz{25.0};     // 外力一阶低通滤波截止频率 (Hz)
+  double accel_ff_gain{0.5};      // 参考加速度惯量前馈比例 β：τ += β·M(q)·J⁻¹·a_ff（模型不准时只补一部分，0=关闭）
+  double wrench_lpf_hz{25.0};     // 外力一阶低通截止频率 (Hz)，按传感器原始速率逐帧执行
   double force_deadzone_n{0.35};  // 外力各向同性范数死区 (N)，严格保持力的方向不变
   double torque_deadzone_nm{0.02}; // 外力矩各向同性范数死区 (Nm)
   double max_vel_mps{0.5};        // 参考线速度上限 (m/s)，<= 0 不限幅
@@ -105,6 +106,8 @@ struct CartesianAdmittanceOutput {
   Eigen::Matrix3d rotation{Eigen::Matrix3d::Identity()};
   Eigen::Vector3d linear_velocity{Eigen::Vector3d::Zero()};
   Eigen::Vector3d angular_velocity{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d linear_acceleration{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d angular_acceleration{Eigen::Vector3d::Zero()};
   Vec6 kp{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
 };
 
@@ -113,7 +116,6 @@ class CartesianAdmittance {
 public:
   void reset() noexcept {
     initialized_ = false;
-    wrench_filt_init_ = false;
     v_ref_.setZero();
     w_ref_.setZero();
     v_ff_.reset();
@@ -137,6 +139,12 @@ public:
   const Eigen::Vector3d & ref_angular_velocity() const noexcept { return w_ref_; }
   const Eigen::Vector3d & ff_linear_velocity() const noexcept { return v_ff_.out; }
   const Eigen::Vector3d & ff_angular_velocity() const noexcept { return w_ff_.out; }
+  Eigen::Vector3d ff_linear_acceleration() const noexcept {
+    return v_ff_.rate(last_vel_ff_cutoff_pos_hz_);
+  }
+  Eigen::Vector3d ff_angular_acceleration() const noexcept {
+    return w_ff_.rate(last_vel_ff_cutoff_rot_hz_);
+  }
   const Eigen::Vector3d & filtered_ext_force() const noexcept { return f_filt_; }
   const Eigen::Vector3d & filtered_ext_torque() const noexcept { return tau_filt_; }
   double applied_damping_pos() const noexcept { return last_damping_pos_; }
@@ -160,7 +168,7 @@ public:
     const Eigen::Vector3d tool_off(
       outer_cmd.tool_offset[0], outer_cmd.tool_offset[1], outer_cmd.tool_offset[2]);
 
-    // 首次切入或 tool_offset 发生变化时，平滑对齐当前实测位姿并重置速度、前馈与旧作用点外力滤波状态
+    // 首次切入或 tool_offset 发生变化时，平滑对齐当前实测位姿并重置速度与前馈
     const bool reinit = !initialized_ || (tool_off - last_tool_offset_).squaredNorm() > 1e-10;
     if (reinit) {
       p_ref_ = p_curr;
@@ -169,7 +177,6 @@ public:
       w_ref_.setZero();
       v_ff_.reset();
       w_ff_.reset();
-      wrench_filt_init_ = false;
       initialized_ = true;
       last_step_time_ = now_s;
       last_tool_offset_ = tool_off;
@@ -178,9 +185,9 @@ public:
     const double dt = std::clamp(reinit ? 0.005 : (now_s - last_step_time_), 1e-4, 0.05);
     last_step_time_ = now_s;
 
-    // 1. 外力坐标变换至 base_link 系 tool_offset 处 + 一阶低通 + 各向同性范数软死区
-    Eigen::Vector3d f_raw = Eigen::Vector3d::Zero();
-    Eigen::Vector3d tau_raw = Eigen::Vector3d::Zero();
+    // 1. 外力（已在传感器原始速率上低通）变换至 base_link 系 tool_offset 处 + 各向同性范数软死区
+    f_filt_.setZero();
+    tau_filt_.setZero();
     const double age_s = now_s - ext_sample.received_at;
     if (ext_sample.valid &&
       (cfg.wrench_timeout_s <= 0.0 || (age_s >= 0.0 && age_s <= cfg.wrench_timeout_s)))
@@ -188,26 +195,16 @@ public:
       const Eigen::Map<const Eigen::Vector3d> f_in(ext_sample.wrench.data());
       const Eigen::Map<const Eigen::Vector3d> m_in(ext_sample.wrench.data() + 3);
       if (ext_sample.frame == WrenchFrame::BaseLink) {
-        f_raw = f_in;
-        tau_raw = m_in - (r_curr * tool_off).cross(f_in);
+        f_filt_ = f_in;
+        tau_filt_ = m_in - (r_curr * tool_off).cross(f_in);
       } else {
         Eigen::Vector3d r_l6 = tool_off;
         if (ext_sample.frame == WrenchFrame::WrenchSensor) {
           r_l6 -= Eigen::Map<const Eigen::Vector3d>(cfg.legacy_sensor_offset_m.data());
         }
-        f_raw = r_curr * f_in;
-        tau_raw = r_curr * (m_in - r_l6.cross(f_in));
+        f_filt_ = r_curr * f_in;
+        tau_filt_ = r_curr * (m_in - r_l6.cross(f_in));
       }
-    }
-
-    if (!wrench_filt_init_ || cfg.wrench_lpf_hz <= 0.0) {
-      f_filt_ = f_raw;
-      tau_filt_ = tau_raw;
-      wrench_filt_init_ = true;
-    } else {
-      const double alpha = 1.0 - std::exp(-detail::kTwoPi * cfg.wrench_lpf_hz * dt);
-      f_filt_ += alpha * (f_raw - f_filt_);
-      tau_filt_ += alpha * (tau_raw - tau_filt_);
     }
 
     const Eigen::Vector3d f_ext = apply_norm_deadzone(f_filt_, cfg.force_deadzone_n);
@@ -301,6 +298,8 @@ public:
     w_ff_.update(w_ref_, last_vel_ff_cutoff_rot_hz_, dt);
     out.linear_velocity = v_ff_.out;
     out.angular_velocity = w_ff_.out;
+    out.linear_acceleration = ff_linear_acceleration();
+    out.angular_acceleration = ff_angular_acceleration();
     return out;
   }
 
@@ -310,6 +309,12 @@ private:
     Eigen::Vector3d out{Eigen::Vector3d::Zero()};
 
     void reset() noexcept { s1.setZero(); out.setZero(); }
+
+    // 二阶低通输出的连续时间导数 d(out)/dt = ω_c (s1 - out)，即带限参考加速度
+    Eigen::Vector3d rate(double fc_hz) const noexcept {
+      return (fc_hz > 0.0) ? Eigen::Vector3d((detail::kTwoPi * fc_hz) * (s1 - out))
+                           : Eigen::Vector3d::Zero();
+    }
 
     void strip_outward(const Eigen::Vector3d & dir) noexcept {
       CartesianAdmittance::strip_outward(s1, dir);
@@ -363,7 +368,6 @@ private:
   }
 
   bool initialized_{false};
-  bool wrench_filt_init_{false};
   Eigen::Vector3d p_ref_{Eigen::Vector3d::Zero()};
   Eigen::Matrix3d r_ref_{Eigen::Matrix3d::Identity()};
   Eigen::Vector3d v_ref_{Eigen::Vector3d::Zero()};
