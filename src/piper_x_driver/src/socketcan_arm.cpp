@@ -397,9 +397,10 @@ void SocketCanArm::parse_frame(
         if (std::abs(dt_j) < 0.05) {
           const double diff =
             static_cast<double>(get_be_i32(d + 4)) * 1e-3 - (joint_pos_[j] + motor_vel_[j] * dt_j);
-          // 1 s 一阶低通，平均掉 1 mrad 量化与两路帧的采样时差
+          // 差值随姿态（固件重力柔度补偿）变化可达数十 mrad；0.05 s 低通压制 1 mrad 量化毛刺同时紧跟摆臂变化
+          constexpr double kMotorOffsetLpfTauS = 0.05;
           const double a = (motor_offset_stamp_[j] < 0.0)
-            ? 1.0 : 1.0 - std::exp(-std::max(0.0, rx_stamp - motor_offset_stamp_[j]));
+            ? 1.0 : 1.0 - std::exp(-std::max(0.0, rx_stamp - motor_offset_stamp_[j]) / kMotorOffsetLpfTauS);
           motor_pos_offset_[j] += a * (diff - motor_pos_offset_[j]);
           motor_offset_stamp_[j] = rx_stamp;
         }
@@ -880,7 +881,7 @@ void SocketCanArm::cartesian(
 }
 
 void SocketCanArm::mit(const MitTarget & command) {
-  // 电机在自身位置系执行 kp(p - q)，目标需从主板关节系平移过去，否则大 kp 下产生 kp*零位差 的静态力矩误差
+  // 电机在自身编码器系执行 kp(p - q)，目标需从主板修正关节角平移过去，否则大 kp 下产生 kp*差值 的静态力矩误差
   MitTarget motor_cmd = command;
   {
     std::lock_guard<std::mutex> rlock(rx_mu_);
