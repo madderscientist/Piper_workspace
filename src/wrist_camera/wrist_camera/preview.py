@@ -62,16 +62,17 @@ CAMERAS.forEach((cam) => {
     <div class="head">
       <span class="title">${cam.label} (${cam.name} · ${cam.ip})</span>
       <span class="grow"></span>
-      <select data-cam="${cam.name}">
-        <option value="stream1">720×480 (stream1)</option>
-        <option value="stream0">1920×1080 (stream0)</option>
-      </select>
+      <select data-cam="${cam.name}"></select>
     </div>
     <img id="img-${cam.name}" alt="${cam.label}">
     <div class="status" id="st-${cam.name}">连接中…</div>`;
   grid.appendChild(card);
   const sel = card.querySelector('select');
-  sel.value = DEFAULT_STREAM;
+  for (const p of cam.profiles) {
+    sel.add(new Option(`${p.width}×${p.height} (${p.name})`, p.name));
+  }
+  if (cam.profiles.length === 1) sel.disabled = true;
+  else sel.value = DEFAULT_STREAM;
   const img = card.querySelector('img');
   const bind = () => {
     img.src = `/video_feed?camera=${encodeURIComponent(cam.name)}&stream=${encodeURIComponent(sel.value)}&t=${Date.now()}`;
@@ -138,7 +139,7 @@ class _PreviewSlot:
         self._wake = threading.Event()
         self._stopping = threading.Event()
         self._viewers = 0
-        self._stream = default_stream
+        self._stream = entry['profiles'][0]['name'] if len(entry['profiles']) == 1 else default_stream
         self._applied_stream: str | None = None
         self._reader: RtspReader | None = None
         self._frame: tuple[int, bytes, int, int] | None = None
@@ -155,7 +156,7 @@ class _PreviewSlot:
     def add_viewer(self, stream: str = '') -> None:
         with self._cond:
             self._viewers += 1
-            if stream in ('stream0', 'stream1'):
+            if stream in ('stream0', 'stream1') and len(self.entry['profiles']) != 1:
                 self._stream = stream
         self._wake.set()
 
@@ -227,13 +228,13 @@ class _PreviewSlot:
     def _open_reader(self, stream: str) -> None:
         if self._stopping.is_set():
             return
-        url, native = resolve_stream_url(self.name, stream=stream, config_file=self._config_file)
-        if native is None:
-            native = self._probe_fn(url)
-        if native is None:
+        url, size = resolve_stream_url(self.name, stream=stream, config_file=self._config_file)
+        if size is None:
+            size = self._probe_fn(url)
+        if size is None:
             self._error = f'无法探测分辨率：{url}'
             return
-        reader = self._reader_cls(ffmpeg_command(url), native[0], native[1], self._on_frame)
+        reader = self._reader_cls(ffmpeg_command(url, scale=size), size[0], size[1], self._on_frame)
         if self._stopping.is_set():
             reader.stop()
             return
@@ -361,7 +362,9 @@ class PreviewServer(ThreadingHTTPServer):
             for entry in selected
         }
         cam_meta = [
-            {'name': e['name'], 'label': e.get('label', e['name']), 'ip': e.get('ip', '')}
+            {'name': e['name'], 'label': e.get('label', e['name']), 'ip': e.get('ip', ''),
+             'profiles': [{'name': p['name'], 'width': p['width'], 'height': p['height']}
+                          for p in e['profiles']]}
             for e in selected
         ]
         html = (
@@ -398,7 +401,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--arm', default='', help='可选：arm_3 / arm_4 / all（默认同时挂载双臂）')
     parser.add_argument('--camera', default='', help='可选：camera_arm_3 / cam4 / IP 等别名')
     parser.add_argument('--stream', default='stream1', choices=['stream1', 'stream0'],
-                        help='默认码流档位：stream1 (720x480) 或 stream0 (1920x1080)')
+                        help='默认码流档位；单档相机始终使用其唯一档位')
     parser.add_argument('--port', type=int, default=8010)
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--jpeg-quality', type=int, default=75)

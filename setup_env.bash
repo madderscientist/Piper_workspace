@@ -30,4 +30,11 @@ if ! compgen -G "${PIPER_CONFIG_DIR}/arms/*.yaml" > /dev/null; then
     printf 'config/arms/ is empty: copy this machine'"'"'s arms from config/examples/arms/ and set can_port.\n' >&2
 fi
 source "${PIPER_CONFIG_DIR}/env.bash" || return
+if [[ -n "${WRIST_CAMERA_INTERFACE:-}" || -n "${WRIST_CAMERA_SOURCE_IP:-}" ]]; then
+    if declare -F watch_file >/dev/null; then
+        watch_file "${PIPER_CONFIG_DIR}/wrist_camera" "${PIPER_CONFIG_DIR}/wrist_camera/"*.yaml
+    fi
+    PYTHONPATH="${_piper_x_root}/src/wrist_camera:${PYTHONPATH:-}" \
+        python -m wrist_camera.routes || printf '腕部相机直连路由未就绪，请检查本机网络配置。\n' >&2
+fi
 unset _piper_x_root

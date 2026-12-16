@@ -196,7 +196,6 @@ class CameraSource:
         native = _known_native_size(url)
         if target_w > 0 and target_h > 0:
             size = (target_w, target_h)
-            scale = None if native in (None, size) else size
         else:
             if native is None:
                 native = self._probe_fn(url)
@@ -204,10 +203,9 @@ class CameraSource:
                 self._error = f'ffprobe 读不到分辨率：{url}'
                 return
             size = fit_size(native, target_w, target_h)
-            scale = None if size == native else size
         try:
             reader = self._reader_cls(
-                ffmpeg_command(url, scale=scale), size[0], size[1], self._on_raw_frame)
+                ffmpeg_command(url, scale=size), size[0], size[1], self._on_raw_frame)
         except OSError as exc:
             self._error = f'启动 ffmpeg 失败：{exc}'
             return

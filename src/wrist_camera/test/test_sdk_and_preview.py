@@ -25,6 +25,39 @@ from wrist_camera import (
     resolve_stream_url,
 )
 from wrist_camera.preview import PreviewServer
+from wrist_camera import routes
+
+
+def test_routes_add_only_missing_camera_and_skip_reapply_when_ready(monkeypatch):
+    monkeypatch.setenv('WRIST_CAMERA_INTERFACE', 'eno1')
+    monkeypatch.setenv('WRIST_CAMERA_SOURCE_IP', '192.168.123.96')
+    saved = '192.168.123.96/32\n192.168.123.97/32 src=192.168.123.96'
+    active = json.dumps([
+        {'dst': ip, 'scope': 'link', 'prefsrc': '192.168.123.96'}
+        for ip in ('192.168.123.97', '192.168.123.98')
+    ])
+    with patch.object(routes, '_output', side_effect=[
+        'uuid1', saved, active, 'uuid1', saved + ', 192.168.123.98/32 src=192.168.123.96', active,
+    ]), patch.object(subprocess, 'run') as run:
+        routes.main()
+        modify, reapply = [call.args[0] for call in run.call_args_list]
+        assert modify[modify.index('uuid1') + 1:] == ['+ipv4.routes', '192.168.123.98/32 src=192.168.123.96']
+        assert reapply[-3:] == ['device', 'reapply', 'eno1']
+        run.reset_mock()
+        routes.main()
+        run.assert_not_called()
+
+
+def test_single_downscaled_profile_for_both_stream_selectors(tmp_path):
+    config = tmp_path / 'cam.yaml'
+    config.write_text('ip: 192.168.1.122\nprofiles: [{name: stream0, width: 1280, height: 720}]\n')
+    url, size = resolve_stream_url('cam', config_file=config)
+    assert url.endswith('/stream0') and size == (1280, 720)
+    assert resolve_stream_url('cam', 'stream0', config) == (url, size)
+    with patch('wrist_camera.rtsp.subprocess.run') as run:
+        run.return_value = subprocess.CompletedProcess([], 0, stdout=b'P6\n1 1\n255\nabc')
+        grab_frame('cam', config_file=config)
+        assert 'scale=1280:720:flags=area' in run.call_args.args[0]
 
 
 def test_pure_python_import_without_rclpy_or_cv2_and_ppm_decode():

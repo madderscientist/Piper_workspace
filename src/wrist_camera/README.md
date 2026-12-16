@@ -8,6 +8,29 @@ PiPER-X 腕部 IP 相机一体化纯 Python 工具包（无相机 ROS 节点、�
 
 在工作空间外（未设置 `PIPER_CONFIG_DIR`）调用时，需显式传入 `config_file` 参数指向相机配置目录或单个 YAML 文件，否则报错。
 
+默认使用 `stream1`（720×480）和 `stream0`（1920×1080）。若相机只开了主码流，可在该相机 YAML 中指定唯一输出档位，例如：
+
+```yaml
+default_stream: stream0
+profiles:
+  - {name: stream0, width: 1280, height: 720}
+```
+
+此时 SDK 请求任一档均从 `stream0` 取流，默认由 FFmpeg 缩放至 1280×720；预览和标定也只显示这一档。主机缩放不降低网络码率。要节省带宽，需在相机端降低编码码率或开启子码流，再将档位改为 `stream1`。标定时使用与实际取图相同的档位。
+
+### 同交换机跨网段直连
+
+仅当本机腕部相机都在同一网卡的二层网络上时，在工作区 `config/env.bash` 中指定网卡和相机网段内**空闲的本机地址**（不是相机 IP）：
+
+```bash
+export WRIST_CAMERA_INTERFACE=eno1
+export WRIST_CAMERA_SOURCE_IP=192.168.1.121
+```
+
+进入已启用 direnv 的工作区或 `source ./setup_env.bash` 时，自动读取 `config/wrist_camera/*.yaml` 的 `ip`，在该网卡当前激活的 NetworkManager 连接中补齐本机 `/32` 地址和每台相机的 `/32` 直连路由。保留 DHCP 和默认网关，不添加整段网段路由。首次更改需要网络管理权限，重应用连接时 DHCP 可能短暂刷新。配置已生效时不重复写入。也可在加载环境后运行 `python -m wrist_camera.routes`。
+
+未设置上述变量时不管理网络。删除相机 YAML 或停用自动配置不会删除已有的持久化路由；更换网络时可在 NetworkManager 中手动移除旧路由及不再使用的附加地址。
+
 ## 2. Python 直接 `import` 库（取图 + 内外参 + 基座系位姿）
 
 顶层 `import wrist_camera` 不依赖 `rclpy` 或 `cv2`（仅需 `numpy`、`pyyaml` 和系统 `ffmpeg`），在工作空间（`source ./setup_env.bash`）或外部独立虚拟环境（`pip install --no-build-isolation --no-deps -e <workspace>/src/wrist_camera`）中均可直接导入：
@@ -49,7 +72,7 @@ t_base_cam = camera_pose_in_base('arm_4', q_rad_6)
 ```bash
 source ./setup_env.bash
 
-# 默认同时挂载 arm_3 与 arm_4 双臂预览（浏览器打开 http://127.0.0.1:8010，页面内可切 stream1 / stream0）
+# 默认挂载本机全部腕部相机（浏览器打开 http://127.0.0.1:8010，多档相机可切换码流）
 ros2 run wrist_camera preview
 
 # 只预览单台腕部相机或指定默认码流 / 端口（也可直接 python -m wrist_camera.preview ...）

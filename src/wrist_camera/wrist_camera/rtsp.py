@@ -94,11 +94,16 @@ def _parse_camera_file(file: Path) -> dict[str, Any]:
     cfg.setdefault('stream0_url', f'rtsp://{auth}{ip}/stream0' if ip else '')
     cfg.setdefault('stream1_url', f'rtsp://{auth}{ip}/stream1' if ip else '')
     cfg.setdefault('rtsp_url', f'rtsp://{auth}{ip}/{default_stream}' if ip else '')
-    if not cfg.get('profiles') and ip:
+    if not cfg.get('profiles'):
         cfg['profiles'] = [
-            {'name': 'stream1', 'width': 720, 'height': 480, 'url': cfg['stream1_url']},
-            {'name': 'stream0', 'width': 1920, 'height': 1080, 'url': cfg['stream0_url']},
+            {'name': key, 'width': _STREAM_SIZES[key][0], 'height': _STREAM_SIZES[key][1]}
+            for key in ('stream1', 'stream0') if cfg[f'{key}_url']
         ]
+    for profile in cfg['profiles']:
+        if not profile.get('name'):
+            profile['name'] = profile['url'].rstrip('/').rsplit('/', 1)[-1]
+        if not profile.get('url'):
+            profile['url'] = cfg[f"{profile['name']}_url"]
     aliases = [str(a).strip() for a in (cfg.get('aliases') or []) if str(a).strip()]
     for extra in (name, arm, ip, cfg['frame']):
         if extra and extra not in aliases:
@@ -173,7 +178,7 @@ def resolve_stream_url(
     stream: str = 'stream1',
     config_file: str | Path | None = None,
 ) -> tuple[str, tuple[int, int] | None]:
-    """把相机别名 / IP / rtsp:// 地址与码流档位解析为 (rtsp_url, 已知原生尺寸或 None)。"""
+    """解析码流地址和输出尺寸；单档相机的 stream0/stream1 请求均使用唯一档位。"""
     raw = str(camera or '').strip()
     if not raw:
         raise ValueError('必须指定腕部相机（如相机名、arm_id、IP 或 rtsp:// 地址）')
@@ -182,20 +187,19 @@ def resolve_stream_url(
         return raw, _STREAM_SIZES.get(tail)
     cfg = resolve_arm_camera(raw, config_file=config_file)
     key = str(stream or '').strip().lower()
+    if key in ('0', '1'):
+        key = f'stream{key}'
+    profiles = cfg['profiles']
+    if not key or key in ('stream0', 'stream1'):
+        for profile in profiles:
+            if (len(profiles) == 1 or (key and profile.get('name') == key)
+                    or (not key and profile['url'] == cfg['rtsp_url'])):
+                return profile['url'], (int(profile['width']), int(profile['height']))
     if not key:
-        url = cfg['rtsp_url']
-        if url == cfg.get('stream1_url'):
-            return url, (720, 480)
-        if url == cfg.get('stream0_url'):
-            return url, (1920, 1080)
-        return url, None
-    if key in ('stream1', '1'):
-        return cfg['stream1_url'], (720, 480)
-    if key in ('stream0', '0'):
-        return cfg['stream0_url'], (1920, 1080)
+        return cfg['rtsp_url'], None
     if f'{key}_url' in cfg:
-        return cfg[f'{key}_url'], None
-    raise ValueError(f"不支持的码流 {stream!r}，可选 'stream1' (720x480) 或 'stream0' (1920x1080)")
+        return cfg[f'{key}_url'], _STREAM_SIZES.get(key)
+    raise ValueError(f"不支持的码流 {stream!r}，可选 'stream1' 或 'stream0'")
 
 
 def _scale_intrinsic(entry: dict[str, Any], width: int, height: int) -> dict[str, Any]:
@@ -238,8 +242,7 @@ def get_intrinsics(
 ) -> dict[str, Any] | None:
     """读取指定腕部相机的内参字典。
 
-    - 显式指定 width/height，或传 stream='stream1' (720x480) / 'stream0' (1920x1080) 匹配对应档位；
-    - 均未指定时默认匹配 stream1 (720x480)，若不存在则返回最高分辨率已标定档位。
+    - 显式指定 width/height，或按相机配置的输出档位匹配，默认 stream1。
     """
     data = _calibration_for(camera, calib_file, config_file)
     entries = data['intrinsics']
@@ -248,13 +251,13 @@ def get_intrinsics(
     relations = data['profile_relations']
 
     if width <= 0 or height <= 0:
-        if stream:
-            key = stream.strip().lower()
-            if key not in _STREAM_SIZES:
-                raise ValueError(f"不支持的码流 {stream!r}，可选 'stream1' 或 'stream0'")
-            width, height = _STREAM_SIZES[key]
-        else:
-            width, height = 720, 480
+        key = stream.strip().lower() or 'stream1'
+        if key not in _STREAM_SIZES:
+            raise ValueError(f"不支持的码流 {stream!r}，可选 'stream1' 或 'stream0'")
+        size = _STREAM_SIZES[key]
+        if not calib_file or config_file:
+            _, size = resolve_stream_url(camera, key, config_file)
+        width, height = size or _STREAM_SIZES[key]
 
     for entry in entries:
         if (int(entry.get('width', 0)), int(entry.get('height', 0))) == (width, height):
@@ -411,7 +414,9 @@ def grab_frame(
     config_file: str | Path | None = None,
 ) -> np.ndarray:
     """临时连接 RTSP 抓拍单帧并立即断开，平时零后台开销；返回 BGR uint8 (H, W, 3)。"""
-    url, _ = resolve_stream_url(camera, stream=stream, config_file=config_file)
+    url, size = resolve_stream_url(camera, stream=stream, config_file=config_file)
+    if size and not (width or height) and not camera.strip().startswith(('rtsp://', 'rtsps://')):
+        width, height = size
     command = [
         'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
         '-rtsp_transport', 'tcp', '-flags', 'low_delay',
@@ -488,21 +493,19 @@ class WristCamera:
     ) -> None:
         self.camera = camera
         self._config_file = config_file
-        self.url, native = resolve_stream_url(camera, stream=stream, config_file=config_file)
+        self.url, output = resolve_stream_url(camera, stream=stream, config_file=config_file)
         self._reader_cls = reader_cls
         self._stale_timeout = stale_timeout_s
         if width > 0 and height > 0:
             size = (width, height)
-            scale = None if native in (None, size) else size
         else:
-            if native is None:
-                native = probe_fn(self.url)
-            if native is None:
+            if output is None:
+                output = probe_fn(self.url)
+            if output is None:
                 raise RuntimeError(f'无法探测 RTSP 分辨率：{self.url}')
-            size = fit_size(native, width, height)
-            scale = None if size == native else size
+            size = fit_size(output, width, height)
         self.width, self.height = size
-        self._command = ffmpeg_command(self.url, fps=fps, scale=scale)
+        self._command = ffmpeg_command(self.url, fps=fps, scale=size)
         self._cond = threading.Condition()
         self._seq = 0
         self._raw: bytes | None = None
