@@ -70,6 +70,7 @@ def terminal_for_model(model: str) -> CompositeTerminal | None:
 def terminal_body(
     model: str, added_mass_kg: float = 0.0,
     nominal_mass_kg: float | None = None, nominal_com_m: tuple[float, ...] | None = None,
+    added_com_m: tuple[float, ...] | None = None,
 ) -> RigidBody:
     terminal = terminal_for_model(model)
     if terminal is None:
@@ -81,5 +82,5 @@ def terminal_body(
     if added_mass_kg and terminal.payload_link is not None:
         shape = terminal.components[terminal.payload_link]
         bodies.append(RigidBody(
-            added_mass_kg, shape.com_m, shape.inertia * (added_mass_kg / shape.mass_kg)))
+            added_mass_kg, added_com_m or shape.com_m, shape.inertia * (added_mass_kg / shape.mass_kg)))
     return combine_bodies(bodies)

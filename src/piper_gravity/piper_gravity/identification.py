@@ -1,13 +1,13 @@
 """Bidirectional quasi-static decomposition and regularized gravity + static friction fitting."""
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 import numpy as np
-from piper_x_driver.gravity import JointGravityModel
+from piper_x_driver.gravity import ArmGravityModel, JointGravityModel, gravity_torques
 from scipy.optimize import least_squares
 
 
@@ -58,6 +58,10 @@ class GravityIdentificationReport:
     rmse_calibrated: float
     static_friction_mean: float
     static_friction_p85: float
+    gravity_initial: np.ndarray
+    rmse_initial: float
+    gravity_span: float
+    gravity_optimized: bool
 
 
 CSV_COLUMNS = (
@@ -74,9 +78,6 @@ def save_probe_samples_csv(samples: Iterable[ProbeSample], path: str | Path) -> 
         writer = csv.writer(stream)
         writer.writerow(CSV_COLUMNS)
         for s in samples:
-            qf = list(s.q_full[:6]) if len(s.q_full) >= 6 else [0.0] * 6
-            if len(s.q_full) < 6 and 1 <= s.joint <= 6:
-                qf[s.joint - 1] = s.q
             writer.writerow([
                 f'{s.t:.6f}',
                 int(s.joint),
@@ -87,9 +88,14 @@ def save_probe_samples_csv(samples: Iterable[ProbeSample], path: str | Path) -> 
                 f'{s.tau_meas:.8f}',
                 f'{s.tau_kp:.8f}',
                 f'{s.tau_gravity:.8f}',
-                *(f'{val:.8f}' for val in qf),
+                *pose_columns(s),
             ])
     return target
+
+
+def pose_columns(sample: ProbeSample) -> list[str]:
+    # Do not turn a legacy single-axis sweep into a fictitious six-axis pose.
+    return [f'{v:.8f}' for v in sample.q_full[:6]] if len(sample.q_full) >= 6 else [''] * 6
 
 
 def load_probe_samples_csv(path: str | Path) -> list[ProbeSample]:
@@ -198,7 +204,7 @@ def decompose_bidirectional_gravity(
     if hi - lo <= 2.0 * grid_step:
         raise ValueError(f'Insufficient bidirectional angular overlap [{lo:.4f}, {hi:.4f}] rad')
 
-    theta_grid = np.arange(lo, hi + 0.5 * grid_step, grid_step, dtype=float)
+    theta_grid = np.linspace(lo, hi, math.ceil((hi - lo) / grid_step) + 1)
     tau_pos = _interp_sorted(
         [s.q for s in pos_samples],
         [s.selected_torque(torque_source) for s in pos_samples],
@@ -234,9 +240,149 @@ def decompose_bidirectional_gravity(
     )
 
 
+def _gravity_curve(
+    samples: Sequence[ProbeSample], decomp: GravityDecompositionResult,
+    trim_ratio: float, mass_kg: float, com_m: tuple[float, ...], prior: JointGravityModel,
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Project the model onto the same bidirectional angle grid as the observations."""
+    index = samples[0].joint - 1
+    if not all(len(s.q_full) >= 6 for s in samples):
+        # Legacy friction sweeps store applied gravity, not the unscaled CAD curve.
+        recorded = (decomp.gravity_cad - prior.bias) / (prior.scale or 1.0)
+        slope = np.gradient(recorded, decomp.theta_grid)
+        return lambda offsets: recorded + slope * (offsets[index] - prior.angle_offset)
+
+    directions = _extract_quasi_static_subsets(samples, trim_ratio)
+    poses, inverse = np.unique(
+        [s.q_full[:6] for group in directions for s in group], axis=0, return_inverse=True)
+    indices = np.split(inverse.ravel(), [len(directions[0])])
+    angles = [np.unique([s.q for s in group], return_inverse=True, return_counts=True)
+              for group in directions]
+
+    def curve(offsets: np.ndarray) -> np.ndarray:
+        values = np.fromiter(
+            (gravity_torques(q, mass_kg, com_m)[index] for q in poses + offsets),
+            dtype=float, count=len(poses))
+        prediction = np.zeros_like(decomp.theta_grid)
+        for rows, (q, group, counts) in zip(indices, angles):
+            means = np.bincount(group, weights=values[rows]) / counts
+            prediction += 0.5 * np.interp(decomp.theta_grid, q, means)
+        return prediction
+
+    return curve
+
+
+def _fit_weights(
+    samples: Sequence[ProbeSample], theta: np.ndarray, error: np.ndarray,
+) -> tuple[float, np.ndarray]:
+    # Estimate scatter without treating the scale/offset trend as measurement noise.
+    centered = theta - theta.mean()
+    slope = (centered @ error) / (centered @ centered)
+    sigma = max(0.05, float(np.std(error - slope * centered)))
+    # Repeated feedback and denser interpolation do not add independent approaches.
+    points = min(len({s.q_target for s in samples if s.direction == d}) for d in (-1, 1))
+    weights = np.full(len(theta), min(points, 25) / (len(theta) - 1))
+    weights[[0, -1]] *= 0.5
+    return sigma, weights
+
+
+def identify_arm_gravity(
+    by_joint: dict[int, Sequence[ProbeSample]],
+    current: ArmGravityModel,
+    *,
+    mass_kg: float | None = None,
+    com_m: Sequence[float] | None = None,
+    torque_source: str = 'auto',
+    trim_ratio: float = 0.08,
+    grid_step: float = 0.005,
+) -> tuple[ArmGravityModel, dict[int, GravityIdentificationReport]]:
+    """Jointly fit selected axes, keeping the current payload and all unprobed axes."""
+    if not by_joint:
+        raise ValueError('No gravity probe samples provided')
+    body = current.effector_body(mass_kg, com_m)
+    offsets = np.array([current.joint(j).angle_offset for j in range(1, 7)], dtype=float)
+    decompositions = {}
+    curves = {}
+    initial = {}
+    spans = {}
+    weights = {}
+    active = []
+    updated = current
+    for j, samples in sorted(by_joint.items()):
+        if not samples or any(s.joint != j for s in samples):
+            raise ValueError(f'Expected nonempty J{j} samples')
+        prev = current.joint(j)
+        d = decompose_bidirectional_gravity(
+            samples, torque_source=torque_source, trim_ratio=trim_ratio, grid_step=grid_step)
+        decompositions[j] = d
+        curves[j] = _gravity_curve(samples, d, trim_ratio, body.mass_kg, body.com_m, prev)
+        nominal = curves[j](offsets)
+        initial[j] = prev.scale * nominal + prev.bias
+        spans[j] = float(np.ptp(nominal))
+        if j == 1:
+            updated = updated.with_joint(j, JointGravityModel())
+            continue
+        if j == 6 and prev.scale == 0.0 and (
+            current.calibrated_com_m is not None or (current.added_mass_kg and current.added_com_m is not None)
+        ):
+            # Old concentric-tool calibrations disabled J6 even for later eccentric tools.
+            updated = updated.with_joint(j, replace(prev, scale=1.0))
+        if spans[j] >= 0.15:
+            active.append(j)
+            weights[j] = _fit_weights(samples, d.theta_grid, initial[j] - d.gravity_measured)
+
+    offsets = np.array([updated.joint(j).angle_offset for j in range(1, 7)], dtype=float)
+    if active:
+        indices = np.array(active) - 1
+        start = np.array([(updated.joint(j).scale, offsets[j - 1]) for j in active]).ravel()
+
+        def residuals(params: np.ndarray) -> np.ndarray:
+            shifted = offsets.copy()
+            shifted[indices] = params[1::2]
+            errors = []
+            for j, scale in zip(active, params[::2]):
+                predicted = scale * curves[j](shifted) + current.joint(j).bias
+                sigma, weight = weights[j]
+                z = (predicted - decompositions[j].gravity_measured) / sigma
+                # Apply soft_l1 before quadrature; keep the parameter prior quadratic.
+                errors.append(z * np.sqrt(2 * weight / (1 + np.hypot(1, z))))
+            prior = (params - start).reshape(-1, 2) / [0.25, 0.025]
+            return np.concatenate([*errors, prior.ravel()])
+
+        lower = np.minimum(start, np.tile([0.75, -0.025], len(active)))
+        upper = np.maximum(start, np.tile([1.25, 0.025], len(active)))
+        opt = least_squares(residuals, start, bounds=(lower, upper))
+        if not opt.success:
+            raise RuntimeError(f'Gravity fit failed: {opt.message}')
+        candidate = opt.x.round(6)
+        if np.linalg.norm(residuals(candidate)) < np.linalg.norm(residuals(start)):
+            offsets[indices] = candidate[1::2]
+            for j, (scale, angle) in zip(active, candidate.reshape(-1, 2)):
+                updated = updated.with_joint(j, replace(
+                    current.joint(j), scale=float(scale), angle_offset=float(angle)))
+
+    reports = {}
+    for j, d in decompositions.items():
+        fs = float(np.mean(d.stiction_profile))
+        joint = replace(updated.joint(j), static_friction=round(fs, 6))
+        updated = updated.with_joint(j, joint)
+        fitted = joint.scale * curves[j](offsets) + joint.bias
+        reports[j] = GravityIdentificationReport(
+            joint=j, model=joint, decomposition=replace(d, gravity_fitted=fitted),
+            gravity_initial=initial[j],
+            gravity_span=spans[j], gravity_optimized=j in active,
+            rmse_initial=float(np.sqrt(np.mean((initial[j] - d.gravity_measured) ** 2))),
+            rmse_cad=float(np.sqrt(np.mean((d.gravity_cad - d.gravity_measured) ** 2))),
+            rmse_calibrated=float(np.sqrt(np.mean((fitted - d.gravity_measured) ** 2))),
+            static_friction_mean=fs, static_friction_p85=float(np.percentile(d.stiction_profile, 85)),
+        )
+    return updated, reports
+
+
 def identify_joint_gravity(
     samples: Sequence[ProbeSample],
     *,
+    current: ArmGravityModel | None = None,
     torque_source: str = 'auto',
     trim_ratio: float = 0.08,
     grid_step: float = 0.005,
@@ -249,81 +395,7 @@ def identify_joint_gravity(
         raise ValueError(f'Samples must belong to a single joint, got {sorted(joints)}')
     joint_idx = next(iter(joints))
 
-    decomp = decompose_bidirectional_gravity(
-        samples,
-        torque_source=torque_source,
-        trim_ratio=trim_ratio,
-        grid_step=grid_step,
-    )
-    theta_grid = decomp.theta_grid
-    g_meas = decomp.gravity_measured
-    g_cad = decomp.gravity_cad
-    stiction = decomp.stiction_profile
-
-    fs_mean = float(np.mean(stiction))
-    fs_p85 = float(np.percentile(stiction, 85))
-    rmse_cad = float(np.sqrt(np.mean((g_cad - g_meas) ** 2)))
-
-    def eval_cad_shifted(angle_offset: float) -> np.ndarray:
-        d_cad = np.gradient(g_cad, theta_grid) if len(theta_grid) >= 3 else np.zeros_like(g_cad)
-        return g_cad + d_cad * angle_offset
-
-    cad_span = float(np.max(g_cad) - np.min(g_cad))
-    if joint_idx in (1, 6) or cad_span < 0.15:
-        # Upright J1 and concentric J6 have zero gravity compensation (scale=0 for J6, 1 for J1, bias=0)
-        scale = 0.0 if joint_idx == 6 else 1.0
-        angle_offset = 0.0
-        bias = 0.0
-        g_fit = scale * g_cad + bias
-    else:
-        p0 = np.array([1.0, 0.0], dtype=float)
-        lower = np.array([0.75, -0.025], dtype=float)
-        upper = np.array([1.25, +0.025], dtype=float)
-
-        def residuals(params: np.ndarray) -> np.ndarray:
-            s_val, a_val = map(float, params)
-            pred = s_val * eval_cad_shifted(a_val)
-            data_res = (pred - g_meas) / max(1.0, math.sqrt(len(theta_grid) / 25.0))
-            reg = np.array([
-                (s_val - 1.0) * 0.05,
-                a_val * 3.0,
-            ])
-            return np.concatenate([data_res, reg])
-
-        opt = least_squares(
-            residuals, p0, bounds=(lower, upper), loss='soft_l1', f_scale=0.05,
-        )
-        scale, angle_offset = map(float, opt.x)
-        bias = 0.0
-        g_fit = scale * eval_cad_shifted(angle_offset)
-
-    rmse_cal = float(np.sqrt(np.mean((g_fit - g_meas) ** 2)))
-    if rmse_cal > rmse_cad:
-        scale, angle_offset, bias = 1.0, 0.0, 0.0
-        g_fit = g_cad.copy()
-        rmse_cal = rmse_cad
-
-    model = JointGravityModel(
-        scale=round(scale, 6),
-        angle_offset=round(angle_offset, 6),
-        bias=round(bias, 6),
-        static_friction=round(fs_mean, 6),
-    )
-    updated_decomp = GravityDecompositionResult(
-        theta_grid=decomp.theta_grid,
-        tau_pos=decomp.tau_pos,
-        tau_neg=decomp.tau_neg,
-        gravity_measured=decomp.gravity_measured,
-        gravity_cad=decomp.gravity_cad,
-        gravity_fitted=g_fit,
-        stiction_profile=decomp.stiction_profile,
-    )
-    return GravityIdentificationReport(
-        joint=joint_idx,
-        model=model,
-        decomposition=updated_decomp,
-        rmse_cad=rmse_cad,
-        rmse_calibrated=rmse_cal,
-        static_friction_mean=fs_mean,
-        static_friction_p85=fs_p85,
-    )
+    _, reports = identify_arm_gravity(
+        {joint_idx: samples}, current or ArmGravityModel(), torque_source=torque_source,
+        trim_ratio=trim_ratio, grid_step=grid_step)
+    return reports[joint_idx]

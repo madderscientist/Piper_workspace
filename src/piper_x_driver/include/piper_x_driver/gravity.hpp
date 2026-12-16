@@ -99,6 +99,10 @@ struct ArmGravityModel {
   std::map<int, JointGravityModel> joints;
   std::string effector_model;
   double added_mass_kg{0.0};
+  std::optional<Vec3> added_com_m{std::nullopt};
+  // Absolute terminal in link6, replacing nominal geometry plus manual attachments.
+  std::optional<double> calibrated_mass_kg{std::nullopt};
+  std::optional<Vec3> calibrated_com_m{std::nullopt};
 
   void validate() const;
   JointGravityModel joint(int index) const;

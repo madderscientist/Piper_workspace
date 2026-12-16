@@ -171,6 +171,39 @@ TEST(PiperXDriverCppTest, FleetConfigAndDynamicsLoadCleanly) {
   }
 }
 
+TEST(PiperXDriverCppTest, EccentricPayloadChangesWristGravityAndInertia) {
+  auto model = ArmGravityModel{}.for_effector("gripper_with_wrench").with_added_mass(0.1);
+  const Vec6 q{{0.0, 0.9, -1.5, 0.0, 0.0, 1.57}};
+  const auto centered = model.effector_body();
+  const auto old_torque = model.torques(q);
+  model.added_com_m = Vec3{{0.0, -0.06, 0.085}};
+  const auto path = std::filesystem::current_path() / "eccentric_payload_test.yaml";
+  save_gravity_model(model, path.string());
+  const auto restored = load_gravity_model(path.string());
+  std::filesystem::remove(path);
+  EXPECT_EQ(restored.added_com_m, model.added_com_m);
+  const auto body = restored.effector_body();
+  EXPECT_DOUBLE_EQ(body.mass_kg, centered.mass_kg);
+  EXPECT_GT(body.inertia[2][2], centered.inertia[2][2]);
+  EXPECT_GT(std::abs(restored.torques(q)[5] - old_torque[5]), 0.01);
+}
+
+TEST(PiperXDriverCppTest, CalibratedTerminalReplacesNominalAndManualMass) {
+  auto model = ArmGravityModel{}.for_effector("gripper_with_wrench").with_added_mass(0.1);
+  model.calibrated_mass_kg = 1.02;
+  model.calibrated_com_m = Vec3{{0.002, -0.01, 0.07}};
+  const auto path = std::filesystem::current_path() / "calibrated_terminal_test.yaml";
+  save_gravity_model(model, path.string());
+  const auto loaded = load_gravity_model(path.string());
+  std::filesystem::remove(path);
+  const auto nominal = terminal_body("gripper_with_wrench");
+  const Vec6 q{{0.0, 0.9, -1.5, 0.0, 0.0, 1.57}};
+  const auto expected = gravity_torques(q, model.calibrated_mass_kg, model.calibrated_com_m);
+  const auto actual = loaded.torques(q, nominal.mass_kg, nominal.com_m);
+  for (int i = 0; i < 6; ++i) EXPECT_NEAR(actual[i], expected[i], 1e-12);
+  EXPECT_FALSE(loaded.for_effector("gripper").calibrated_mass_kg);
+}
+
 TEST(PiperXDriverCppTest, InverseKinematicsAndFeedbackAgeSkewHandling) {
   const Vec6 q_true{{0.25, 0.95, -1.35, 0.2, 0.45, -0.4}};
   const Vec3 tool_off{{0.0, 0.0, 0.16}};

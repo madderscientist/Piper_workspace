@@ -72,7 +72,7 @@ from piper_x_driver import (
 tau_cad = gravity_torques(q, mass_kg=0.685, com_m=(0.0, 0.0, 0.05))
 kd_auto = max_critical_kd((17.0, 16.0, 15.0, 4.0, 3.0, 3.0), end_effector="gripper_with_wrench")
 
-# 加载标定重力模型（自动应用各关节 angle_offset、scale 与末端等效附加质量 added_mass_kg）
+# 加载标定重力模型（自动应用各关节 angle_offset、scale 与保存的末端参数）
 g_model = load_gravity_model("config/calibration/arm_3_gravity.yaml")
 T_cal = g_model.forward_kinematics(q, tool_offset_m=(0.0, 0.0, 0.16))
 q_cal = g_model.inverse_kinematics(T_cal, q_seed=q, tool_offset_m=(0.0, 0.0, 0.16))
@@ -111,7 +111,12 @@ tau_f = f_model.torques(q, (0.05,) * 6)        # 计算 6 轴摩擦力矩 (Nm)
 
 臂配置目录默认为 `$PIPER_CONFIG_DIR/arms`（即工作空间 `config/arms/`，launch 参数 `config_file:=<目录>` 可覆盖）。目录中每个 `*.yaml` 定义一个臂的 CAN 端口、命名空间、末端选择、补偿系数、标定文件路径和默认 `kp / kd`，示范见 [config/examples/arms](../../config/examples/arms)。三种末端 `teaching_handle / gripper / gripper_with_wrench` 的模型、质量属性、来源及自动阻尼所需的最大关节惯量统一保存在 [config/effectors.yaml](config/effectors.yaml)，通过同一加载和合成逻辑得到总质量、质心与惯性张量。旧末端保留原 CAD 聚合参数，带传感器的末端保留各部件的均匀密度 mesh 参数。运行时保存机械臂配置只改写该臂自己的文件。
 
-arm3、arm4 默认使用 `gripper_with_wrench`，加载 `piper_description_with_wrench.urdf`，名义总质量为 0.685505 kg。各部件参数已变换到驱动原 `link6` 坐标系。重力标定文件中的 `added_mass_kg` 只增加夹爪底座的质量，用于等效表示未建模的相机等附件；驱动同时更新重力、惯量和自动阻尼计算，配置遥测中的 `gravity_payload` 提供应用后的总质量、质心和惯性张量。
+arm3、arm4 默认使用 `gripper_with_wrench`，名义总质量为 0.685505 kg。驱动只读取重力标定文件，不直接读取 PaXini 文件或订阅力传感器来更新重力模型。
+
+- `calibrated_mass_kg` 和 `calibrated_com_m` 成对表示**整个末端**在 `link6` 系下的质量和质心，存在时不再叠加手动附件。
+- 没有这两个字段时使用 URDF 名义值及可选的手动附件 `added_mass_kg`、`added_com_m`。`gravity_payload` 中的 `total_mass_kg`、`com_m` 是实际使用的合成值。
+
+更换末端附件后，按[重力标定说明](../piper_gravity/README.md)重新标定工具和关节。
 
 ```bash
 # 启动四臂驱动（启动后自动退出可能残留的原生 Leader 模式、使能六关节并进入 MIT 补偿模式）

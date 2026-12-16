@@ -96,7 +96,9 @@ ros2 service call /arm_4/clear_tare std_srvs/srv/Trigger '{}'
 
 先启动机械臂驱动及 paxini_driver，再运行 `ros2 run paxini_driver calibrate`。
 这是独立的 ROS 客户端程序，只通过话题和服务获取数据、控制机械臂；不打开传感器串口。
-标定完成后写入该传感器的 `calibration` 文件，再请求其驱动的 `reload_config`，驱动立即应用新结果。
+标定完成后写入该传感器的 `calibration` 文件，再请求其驱动的 `reload_config`，**只有传感器驱动**立即应用新结果。
+
+首次安装或更换工具侧附件时，装好常驻附件、夹爪空载运行 `run`，完成后再运行[关节重力与静摩擦标定](../piper_gravity/README.md)。后者在拟合时读取保存的 `tool_mass_kg` 和 `tool_com_m`，不需要传感器节点持续在线。运行时 `tare` 不更新这些参数，也不能代替工具标定。
 
 所有传感器共用包内 `px6d.yaml` 的 `calibration_poses`，只需任选一只臂记录一套。
 当前公共列表是 arm4 记录的五个姿态。`record` 追加公共姿态，`clear` 清空公共姿态；

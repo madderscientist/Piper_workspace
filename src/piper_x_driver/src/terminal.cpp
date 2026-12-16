@@ -167,7 +167,8 @@ RigidBody terminal_body(
   const std::string & model,
   double added_mass_kg,
   std::optional<double> nominal_mass_kg,
-  std::optional<Vec3> nominal_com_m)
+  std::optional<Vec3> nominal_com_m,
+  std::optional<Vec3> added_com_m)
 {
   auto terminal = terminal_for_model(model);
   if (!terminal.has_value()) {
@@ -194,7 +195,7 @@ RigidBody terminal_body(
         pinertia[r][c] = shape.inertia[r][c] * pscale;
       }
     }
-    bodies.push_back(RigidBody{added_mass_kg, shape.com_m, pinertia});
+    bodies.push_back(RigidBody{added_mass_kg, added_com_m.value_or(shape.com_m), pinertia});
   }
   return combine_bodies(bodies);
 }

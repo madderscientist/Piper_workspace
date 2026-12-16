@@ -86,6 +86,7 @@
             <span class="sub-badge" id="selected-arm-summary">can0 · /arm_1</span>
           </header>
           <p class="helper-note">
+            <strong>扫描前：</strong>先完成 PaXini 工具标定（如有）和六轴重力与静摩擦标定，确认驱动已加载新重力模型。此处测动摩擦与周期谐波。<br />
             <strong>为什么同一时刻只动一个关节？</strong>
             多关节同时运动会引入科氏力、离心力及下游连杆重心变化，掩盖微小的“齿轮感”波纹。因此选定一个 CAN 口后，系统采用<strong>“单轴运动、其余五轴 MIT 锁死”</strong>的方式，按 <code>J1 → J2 → … → J6</code> 顺序自动依次完成整臂标定（也可单独重标任意一轴）。
           </p>

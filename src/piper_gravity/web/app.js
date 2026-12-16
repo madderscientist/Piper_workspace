@@ -1,11 +1,11 @@
 (() => {
   const JOINT_NOTES = {
     1: 'J1 绕竖直轴旋转，重力矩理论为 0（仅测静摩擦 Fs）',
-    2: 'J2 肩部俯仰主承重轴，重点标定 scale / angle_offset / bias',
-    3: 'J3 肘部俯仰主承重轴，重点标定 scale / angle_offset / bias',
+    2: 'J2 肩部俯仰主承重轴，联合标定 scale / angle_offset',
+    3: 'J3 肘部俯仰主承重轴，联合标定 scale / angle_offset',
     4: 'J4 前臂滚转轴，受前端姿态耦合重力影响',
     5: 'J5 腕部俯仰轴，受末端夹爪/手柄重心影响',
-    6: 'J6 法兰旋转轴，重力矩极小（主要测静摩擦 Fs）',
+    6: 'J6 法兰轴，测静摩擦 Fs，按偏心质心补偿重力',
   };
 
   const DEFAULT_ARMS = [
@@ -18,6 +18,7 @@
   const state = {
     selectedArmId: 'arm_1',
     selectedNamespace: '/arm_1',
+    pathsInitialized: false,
     activeJointTab: 2,
     arms: DEFAULT_ARMS,
     defaultRanges: {
@@ -28,7 +29,6 @@
       5: [-0.40, 0.40],
       6: [-0.50, 0.50],
     },
-    planEnabled: { 1: false, 2: true, 3: true, 4: true, 5: true, 6: false },
     jointFits: {},
     models: {},
   };
@@ -61,7 +61,7 @@
           <span>${statusDot}</span>
         </div>
         <div class="arm-card-name">${arm.name} (${arm.namespace})</div>
-        <div class="arm-card-meta">已标定 ${calCount}/6 轴 · 状态 ${pPhase}</div>
+        <div class="arm-card-meta">已有参数 ${calCount}/6 轴 · 状态 ${pPhase}</div>
       `;
       btn.addEventListener('click', () => {
         state.selectedArmId = arm.id;
@@ -80,6 +80,11 @@
     if (cur && el('selected-arm-summary')) {
       el('selected-arm-summary').textContent = `${cur.can_port} · ${cur.namespace}`;
     }
+    const terminal = cur?.terminal;
+    const sources = { calibrated: 'PaXini 标定快照', manual: 'URDF + 手动附件', urdf: 'URDF 名义值' };
+    el('terminal-summary').textContent = terminal
+      ? `当前重力模型：${sources[terminal.source]} · 末端 ${terminal.mass_kg.toFixed(4)} kg · link6 质心 [${terminal.com_m.map(x => (x * 1000).toFixed(1)).join(', ')}] mm`
+      : '当前重力模型：等待末端参数';
   }
 
   function notify(msg, isError = false) {
@@ -94,11 +99,11 @@
   function renderPlanTable() {
     const tbody = el('plan-tbody');
     tbody.innerHTML = '';
-    for (let j = 1; j <= 6; j++) {
+    for (let j = 6; j >= 1; j--) {
       const [lo, hi] = state.defaultRanges[j] || [-0.4, 0.4];
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td><input type="checkbox" data-plan-check="${j}" ${state.planEnabled[j] ? 'checked' : ''} /></td>
+        <td><input type="checkbox" data-plan-check="${j}" aria-label="采集 J${j}" checked /></td>
         <td><strong>J${j}</strong></td>
         <td><input type="number" step="0.05" data-plan-min="${j}" value="${lo.toFixed(2)}" style="width:76px" /></td>
         <td><input type="number" step="0.05" data-plan-max="${j}" value="${hi.toFixed(2)}" style="width:76px" /></td>
@@ -203,20 +208,30 @@
     if (modelYaml && el('yaml-preview').textContent !== modelYaml) {
       el('yaml-preview').textContent = modelYaml;
     }
-    if (!fit) return;
+    if (!fit) {
+      el('fit-summary').textContent = `J${state.activeJointTab} 暂无本次拟合结果`;
+      ['scale', 'offset', 'bias', 'fs', 'rmse'].forEach(k => { el(`kpi-${k}`).textContent = '--'; });
+      drawChart('canvas-gravity', [], []);
+      drawChart('canvas-stiction', [], []);
+      return;
+    }
     const m = fit.model;
     const met = fit.metrics;
+    const gravityMode = met.gravity_optimized ? '参与重力联合拟合'
+      : fit.joint === 1 ? '竖直轴，重力矩为零' : '重力变化较小，沿用模型补偿';
+    el('fit-summary').textContent =
+      `J${fit.joint} · ${gravityMode} · 名义重力矩变化 ${met.gravity_span.toFixed(3)} N·m · 已测静摩擦 Fs`;
     el('kpi-scale').textContent = m.scale.toFixed(4);
     el('kpi-offset').textContent = `${m.angle_offset >= 0 ? '+' : ''}${m.angle_offset_deg.toFixed(2)}°`;
     el('kpi-bias').textContent = `${m.bias >= 0 ? '+' : ''}${m.bias.toFixed(4)} Nm`;
     el('kpi-fs').textContent = `${met.static_friction_mean.toFixed(3)} / ${met.static_friction_p85.toFixed(3)} Nm`;
-    el('kpi-rmse').textContent = `${met.rmse_cad.toFixed(3)} → ${met.rmse_calibrated.toFixed(3)} Nm`;
+    el('kpi-rmse').textContent = `${met.rmse_initial.toFixed(3)} → ${met.rmse_calibrated.toFixed(3)} Nm`;
 
     const c = fit.curves;
     drawChart('canvas-gravity', c.theta_grid, [
       { data: c.tau_pos, color: '#245cbe', dash: [4, 3], width: 1.3 },
       { data: c.tau_neg, color: '#d97706', dash: [4, 3], width: 1.3 },
-      { data: c.gravity_cad, color: '#94a3b8', width: 1.8 },
+      { data: c.gravity_initial, color: '#94a3b8', width: 1.8 },
       { data: c.gravity_measured, color: '#0f172a', width: 1.5 },
       { data: c.gravity_fitted, color: '#15714d', width: 2.4 },
     ]);
@@ -250,6 +265,7 @@
       await postJson('/api/probe/start', {
         namespace: state.selectedNamespace,
         joints_plan: plan,
+        torque_source: el('select-torque-source').value,
         num_points: Number(el('input-num-points').value),
         pre_travel: Number(el('input-pre-travel').value),
         approach_speed: Number(el('input-approach-speed').value),
@@ -270,10 +286,11 @@
       el('ros-text').textContent = 'ROS 2 已连接';
       if (data.arms && data.arms.length) {
         state.arms = data.arms;
-        if (!state.arms.some((a) => a.id === state.selectedArmId)) state.selectedArmId = state.arms[0].id;
-        if (!el('input-output-yaml').value) {
-          applyArmPaths(state.arms.find((a) => a.id === state.selectedArmId));
-        }
+        const selected = state.arms.find((a) => a.id === state.selectedArmId) || state.arms[0];
+        if (!state.pathsInitialized || selected.id !== state.selectedArmId) applyArmPaths(selected);
+        state.pathsInitialized = true;
+        state.selectedArmId = selected.id;
+        state.selectedNamespace = selected.namespace;
       }
       let fitsChanged = false;
       if (data.models) {
@@ -302,7 +319,7 @@
           const tm = arm.torque ? arm.torque[i].toFixed(3) : '--';
           const gc = arm.gravity_cad ? arm.gravity_cad[i].toFixed(3) : '--';
           const gcal = arm.gravity_calibrated ? arm.gravity_calibrated[i].toFixed(3) : '--';
-          const done = (arm.calibrated_joints || []).includes(i + 1);
+          const fs = arm.static_friction?.[i + 1];
           const tr = document.createElement('tr');
           tr.innerHTML = `
             <td>J${i + 1}</td>
@@ -311,7 +328,7 @@
             <td>${tm}</td>
             <td>${gc}</td>
             <td>${gcal}</td>
-            <td>${done ? '✓ 已标定' : '默认 CAD'}</td>
+            <td>${Number.isFinite(fs) ? fs.toFixed(3) : '未测'}</td>
           `;
           tbody.appendChild(tr);
         }
@@ -325,8 +342,10 @@
           ? Math.round((100 * probe.segment_index) / probe.segment_total)
           : 0;
         el('probe-progress-fill').style.width = `${pct}%`;
+        const queue = probe.queue_total
+          ? `J${probe.config.joint} · 第 ${probe.queue_index + 1}/${probe.queue_total} 轴 · ` : '';
         el('probe-progress-label').textContent =
-          `${probe.phase} (${probe.segment_index}/${probe.segment_total})`;
+          probe.error || `${queue}${probe.phase} (${probe.segment_index}/${probe.segment_total})`;
       }
       if (fitsChanged) {
         renderJointTabs();
@@ -347,23 +366,18 @@
     }, 1000);
 
     el('btn-select-gravity-joints').addEventListener('click', () => {
-      [1, 2, 3, 4, 5, 6].forEach((j) => {
-        state.planEnabled[j] = j >= 2 && j <= 5;
-        const cb = document.querySelector(`[data-plan-check="${j}"]`);
-        if (cb) cb.checked = state.planEnabled[j];
+      document.querySelectorAll('[data-plan-check]').forEach((cb) => {
+        const j = Number(cb.dataset.planCheck);
+        cb.checked = j >= 2 && j <= 5;
       });
     });
 
     el('btn-select-all-joints').addEventListener('click', () => {
-      [1, 2, 3, 4, 5, 6].forEach((j) => {
-        state.planEnabled[j] = true;
-        const cb = document.querySelector(`[data-plan-check="${j}"]`);
-        if (cb) cb.checked = true;
-      });
+      document.querySelectorAll('[data-plan-check]').forEach((cb) => { cb.checked = true; });
     });
 
     el('btn-start-queue').addEventListener('click', () => {
-      const selected = [1, 2, 3, 4, 5, 6].filter((j) => {
+      const selected = [6, 5, 4, 3, 2, 1].filter((j) => {
         const cb = document.querySelector(`[data-plan-check="${j}"]`);
         return cb && cb.checked;
       });

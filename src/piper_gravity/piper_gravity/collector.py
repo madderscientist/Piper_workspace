@@ -36,11 +36,10 @@ def realized_gains(joint: int, kp: float, kd: float) -> tuple[float, float]:
     idx = joint - 1
     scale = MIT_GAIN_SCALE[idx]
     raw_uint = round(kp / MIT_KP_LSB[idx]) if kp > 0.0 else 0
-    if raw_uint <= 0 or kd < MIT_KD_LSB[idx]:
-        return 0.0, 0.0
+    # Low damping puts gravity on the feedforward channel, not the position spring.
     kp_uint = min(4095, raw_uint)
     kp_real = scale * (kp_uint * 500.0 / 4095.0)
-    kd_real = scale * max(0.0, min(5.0, kd / scale))
+    kd_real = scale * min(5.0, kd / scale) if kd >= MIT_KD_LSB[idx] else 0.0
     return float(kp_real), float(kd_real)
 
 
@@ -82,6 +81,17 @@ class ProbeConfig:
             raise ValueError('kd requires six non-negative finite values')
         if self.rate_hz <= 0 or not math.isfinite(self.rate_hz):
             raise ValueError('rate_hz must be finite and positive')
+
+    def feedback_gains(
+        self, kp: Sequence[float] | None, kd: Sequence[float] | None,
+    ) -> tuple[float, float]:
+        i = self.joint - 1
+        if kp is not None and kd is not None and len(kp) >= 6 and len(kd) >= 6:
+            if kp[i] > 0.0 and kd[i] >= 0.0:
+                return realized_gains(self.joint, kp[i], kd[i])
+        # Never combine the probe's KP with a zero KD from idle telemetry.
+        assert self.kd is not None
+        return realized_gains(self.joint, self.kp[i], self.kd[i])
 
 
 @dataclass(frozen=True)
@@ -277,22 +287,9 @@ class ProbeCollectorNode(Node):
             dq_val = self.latest_velocity[j_idx]
             # Wait for the second half of the settle hold and verify velocity is near zero
             if elapsed >= 0.4 * seg.duration and abs(dq_val) <= 0.03:
-                assert self.config.kd is not None
-                kp_cmd = (
-                    self.applied_kp[j_idx]
-                    if self.applied_kp is not None and len(self.applied_kp) >= 6 and self.applied_kp[j_idx] > 0.0
-                    else self.config.kp[j_idx]
-                )
-                kd_cmd = (
-                    self.applied_kd[j_idx]
-                    if self.applied_kd is not None and len(self.applied_kd) >= 6 and self.applied_kd[j_idx] >= 0.0
-                    else self.config.kd[j_idx]
-                )
-                kp_real, kd_real = realized_gains(
-                    self.config.joint, kp_cmd, kd_cmd,
-                )
+                kp_real, kd_real = self.config.feedback_gains(self.applied_kp, self.applied_kd)
                 q_val = self.latest_position[j_idx]
-                # Fit baseline: nominal effector plus configured added_mass_kg, no joint calibration.
+                # Keep nominal CAD in the CSV for diagnostics; fitting uses q_full and the current model.
                 g_torques = replace(self.gravity_model or ArmGravityModel(), joints={}).torques(
                     self.latest_position[:6], **self.effector_kwargs)
                 if (self.applied_gravity_torques is not None

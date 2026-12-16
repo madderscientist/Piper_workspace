@@ -35,4 +35,4 @@ config/
 1. 执行 `source ./setup_env.bash`，会自动创建目录骨架并从 `examples/env.bash` 复制 `env.bash`（不会覆盖已有文件）。
 2. 从 `examples/arms/` 复制本机实际接入的机械臂文件到 `arms/`，按本机接线修改 `can_port`。
 3. 如有外设，从 `examples/<package>/` 复制对应模板到 `<package>/`，按本机设备修改端口/地址/序列号等字段。
-4. 按根目录 `README.md` 中的步骤运行重力、摩擦及外设标定，结果会自动写入 `calibration/`。
+4. 按[完整流程](../README.md#新机器或重新标定的完整流程)依次进行 PaXini 工具标定（如有）、关节重力与静摩擦联合标定、动摩擦与谐波标定。重力拟合按 `paxini_driver/*.yaml` 的 `arm` 匹配传感器，并读取其 `calibration` 指向的结果；无需在臂文件里反向引用传感器。

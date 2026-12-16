@@ -140,21 +140,42 @@ def _max_critical_kd_cached(
     end_effector: str,
     scales: tuple[float, ...],
     added_mass_kg: float,
+    added_com_m: tuple[float, ...] | None,
+    calibrated_mass_kg: float | None,
+    calibrated_com_m: tuple[float, ...] | None,
 ) -> tuple[float, ...]:
     if _cpp_core is not None:
-        return _cpp_core.max_critical_kd_raw(kp, end_effector, scales, added_mass_kg)
+        return _cpp_core.max_critical_kd_raw(
+            kp, end_effector, scales, added_mass_kg, added_com_m, calibrated_mass_kg, calibrated_com_m)
     inertias = _MAX_INERTIA.get(end_effector, _MAX_INERTIA['teaching_handle'])
     terminal = terminal_for_model(end_effector)
-    if terminal is not None and terminal.payload_link is not None and added_mass_kg:
+    if terminal is not None and calibrated_mass_kg is not None:
+        nominal = terminal.body()
+        actual = terminal_body(end_effector, 0.0, calibrated_mass_kg, calibrated_com_m)
+
+        def about_origin(body: RigidBody) -> np.ndarray:
+            c = np.asarray(body.com_m)
+            return body.inertia + body.mass_kg * ((c @ c) * np.eye(3) - np.outer(c, c))
+
+        delta = about_origin(actual) - about_origin(nominal)
+        dm = max(0.0, actual.mass_kg - nominal.mass_kg)
+        dh = np.linalg.norm(actual.mass_kg * np.asarray(actual.com_m)
+                            - nominal.mass_kg * np.asarray(nominal.com_m))
+        lengths = np.array([sum(np.linalg.norm(v) for v in _XYZ[j + 1:]) for j in range(6)])
+        increment = dm * lengths**2 + 2 * dh * lengths + np.linalg.eigvalsh(delta).max()
+        increment[5] = delta[2, 2]
+        inertias = tuple(v + max(0.0, d) for v, d in zip(inertias, increment))
+    elif terminal is not None and terminal.payload_link is not None and added_mass_kg:
         shape = terminal.components[terminal.payload_link]
         unit = shape.inertia / shape.mass_kg
-        radius = float(np.linalg.norm(shape.com_m))
+        center = added_com_m or shape.com_m
+        radius = float(np.linalg.norm(center))
         unit_max = float(np.linalg.eigvalsh(unit).max())
         increment = [
             (sum(float(np.linalg.norm(v)) for v in _XYZ[j + 1:]) + radius) ** 2 + unit_max
             for j in range(6)
         ]
-        increment[5] = unit[2, 2] + shape.com_m[0] ** 2 + shape.com_m[1] ** 2
+        increment[5] = unit[2, 2] + center[0] ** 2 + center[1] ** 2
         inertias = tuple(v + added_mass_kg * d for v, d in zip(inertias, increment))
     return tuple(
         round(math.sqrt(2.0 * (scale * inertia) * max(0.0, float(k))), 2)
@@ -178,6 +199,9 @@ def max_critical_kd(
     added_mass = 0.0 if gravity_model is None else float(gravity_model.added_mass_kg)
     return _max_critical_kd_cached(
         tuple(float(k) for k in kp), str(end_effector), scales, added_mass,
+        gravity_model.added_com_m if gravity_model is not None else None,
+        gravity_model.calibrated_mass_kg if gravity_model is not None else None,
+        gravity_model.calibrated_com_m if gravity_model is not None else None,
     )
 
 
@@ -954,35 +978,61 @@ _DEFAULT_JOINT_GRAVITY = JointGravityModel()
 
 @dataclass(frozen=True)
 class ArmGravityModel:
-    """Six-joint calibrated gravity model container for one PiPER-X arm."""
+    """Six-joint gravity model with an optional absolute terminal snapshot in link6.
+
+    calibrated_mass_kg and calibrated_com_m replace the whole nominal terminal,
+    including added_mass_kg. Inertia retains the nominal unit-mass shape because
+    a static measurement only identifies mass and first moment.
+    """
 
     arm_id: str = 'arm_1'
     joints: dict[int, JointGravityModel] = field(default_factory=dict)
     effector_model: str = ''
     added_mass_kg: float = 0.0
+    added_com_m: tuple[float, ...] | None = None
+    calibrated_mass_kg: float | None = None
+    calibrated_com_m: tuple[float, ...] | None = None
 
     def __post_init__(self):
         if not math.isfinite(self.added_mass_kg) or self.added_mass_kg < 0:
             raise ValueError('Added gripper mass must be finite and non-negative')
+        if self.added_com_m is not None and (
+            len(self.added_com_m) != 3 or not all(math.isfinite(x) for x in self.added_com_m)
+        ):
+            raise ValueError('added_com_m must contain three finite coordinates')
+        if (self.calibrated_mass_kg is None) != (self.calibrated_com_m is None):
+            raise ValueError('Calibrated terminal mass and COM must be provided together')
+        if self.calibrated_mass_kg is not None and (
+            not math.isfinite(self.calibrated_mass_kg) or self.calibrated_mass_kg <= 0
+        ):
+            raise ValueError('Calibrated terminal mass must be finite and positive')
+        if self.calibrated_com_m is not None and (
+            len(self.calibrated_com_m) != 3 or not all(math.isfinite(x) for x in self.calibrated_com_m)
+        ):
+            raise ValueError('calibrated_com_m must contain three finite coordinates')
 
     def for_effector(self, model: str) -> 'ArmGravityModel':
         terminal = terminal_for_model(model)
-        if terminal is None or terminal.payload_link is None:
-            return replace(self, effector_model='', added_mass_kg=0.0)
-        mass = self.added_mass_kg if self.effector_model in ('', terminal.model) else 0.0
-        return replace(self, effector_model=terminal.model, added_mass_kg=mass)
+        name = terminal.model if terminal is not None and terminal.payload_link is not None else ''
+        if not name or (self.effector_model and self.effector_model != name):
+            return replace(self, effector_model=name, added_mass_kg=0.0, added_com_m=None,
+                           calibrated_mass_kg=None, calibrated_com_m=None)
+        return replace(self, effector_model=name)
 
     def with_added_mass(self, mass_kg: float) -> 'ArmGravityModel':
-        return replace(self, added_mass_kg=float(mass_kg))
+        return replace(self, added_mass_kg=float(mass_kg), calibrated_mass_kg=None, calibrated_com_m=None)
 
     def effector_body(self, mass_kg=None, com_m=None, end_effector='teaching_handle') -> RigidBody:
         name = self.effector_model or end_effector
+        if self.calibrated_mass_kg is not None:
+            return terminal_body(name, nominal_mass_kg=self.calibrated_mass_kg,
+                                 nominal_com_m=self.calibrated_com_m)
         if not self.effector_model:
             mass_kg = float(_MASS[6]) if mass_kg is None else mass_kg
             com_m = tuple(_COM[6]) if com_m is None else com_m
         return terminal_body(
             name if terminal_for_model(name) is not None else 'teaching_handle',
-            self.added_mass_kg, mass_kg, None if com_m is None else tuple(com_m))
+            self.added_mass_kg, mass_kg, None if com_m is None else tuple(com_m), self.added_com_m)
 
     def joint(self, index: int) -> JointGravityModel:
         if not 1 <= index <= 6:
@@ -1144,6 +1194,11 @@ class ArmGravityModel:
         }
         if self.effector_model:
             data.update(effector_model=self.effector_model, added_mass_kg=float(self.added_mass_kg))
+            if self.added_com_m is not None:
+                data['added_com_m'] = list(self.added_com_m)
+            if self.calibrated_com_m is not None:
+                data.update(calibrated_mass_kg=self.calibrated_mass_kg,
+                            calibrated_com_m=list(self.calibrated_com_m))
         return data
 
     @classmethod
@@ -1168,6 +1223,11 @@ class ArmGravityModel:
             arm_id=str(data.get('arm_id', 'arm_1')), joints=joints,
             effector_model=str(data.get('effector_model', '')),
             added_mass_kg=float(data.get('added_mass_kg', 0.0)),
+            added_com_m=tuple(map(float, data['added_com_m'])) if data.get('added_com_m') is not None else None,
+            calibrated_mass_kg=(
+                float(data['calibrated_mass_kg']) if data.get('calibrated_mass_kg') is not None else None),
+            calibrated_com_m=(
+                tuple(map(float, data['calibrated_com_m'])) if data.get('calibrated_com_m') is not None else None),
         )
 
 

@@ -241,6 +241,9 @@ class FleetConfig:
             body = model.effector_body(effector.mass_kg, effector.com_m)
             data['gravity_payload'] = {
                 'added_mass_kg': model.added_mass_kg,
+                'added_com_m': model.added_com_m,
+                'calibrated_mass_kg': model.calibrated_mass_kg,
+                'calibrated_com_m': model.calibrated_com_m,
                 'total_mass_kg': body.mass_kg,
                 'com_m': body.com_m,
                 'inertia_kg_m2': body.inertia.tolist(),

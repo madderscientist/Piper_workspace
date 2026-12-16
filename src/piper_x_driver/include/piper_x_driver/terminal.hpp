@@ -48,6 +48,7 @@ RigidBody terminal_body(
   const std::string & model,
   double added_mass_kg = 0.0,
   std::optional<double> nominal_mass_kg = std::nullopt,
-  std::optional<Vec3> nominal_com_m = std::nullopt);
+  std::optional<Vec3> nominal_com_m = std::nullopt,
+  std::optional<Vec3> added_com_m = std::nullopt);
 
 }  // namespace piper_x_driver

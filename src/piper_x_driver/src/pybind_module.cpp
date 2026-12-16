@@ -297,11 +297,18 @@ PYBIND11_MODULE(_core, m) {
     [](const py::sequence & kp,
        const std::string & end_effector,
        const py::sequence & scales,
-       double added_mass_kg)
+       double added_mass_kg,
+       std::optional<Vec3> added_com_m,
+       std::optional<double> calibrated_mass_kg,
+       std::optional<Vec3> calibrated_com_m)
     {
       ArmGravityModel gm;
       gm.effector_model = "";
       gm.added_mass_kg = added_mass_kg;
+      gm.added_com_m = added_com_m;
+      gm.calibrated_mass_kg = calibrated_mass_kg;
+      gm.calibrated_com_m = calibrated_com_m;
+      gm.validate();
       const Vec6 sc = seq_to_vec6(scales, "scales");
       for (int i = 0; i < 6; ++i) {
         JointGravityModel jm;
@@ -313,7 +320,10 @@ PYBIND11_MODULE(_core, m) {
     py::arg("kp"),
     py::arg("end_effector"),
     py::arg("scales"),
-    py::arg("added_mass_kg"));
+    py::arg("added_mass_kg"),
+    py::arg("added_com_m") = py::none(),
+    py::arg("calibrated_mass_kg") = py::none(),
+    py::arg("calibrated_com_m") = py::none());
 
   m.def(
     "adaptive_stiffness_scale",

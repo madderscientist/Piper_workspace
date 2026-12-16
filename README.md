@@ -178,15 +178,25 @@ for iface in can0 can1 can2 can3; do sudo ip link set "$iface" type can bitrate 
 
 **⑤ 启动驱动**：`ros2 launch piper_x_driver all_arms.launch.py`。未标定的臂会打印 `gravity/friction not calibrated` 警告，属正常现象。
 
-**⑥ 重力与静摩擦标定（必须先于摩擦标定）**：摩擦辨识要从实测力矩中扣除重力矩，重力模型不准会污染摩擦结果。
+**⑥ PaXini 工具标定（装有 PX6D 时）**：装好常驻附件（包括腕部相机和支架），夹爪不夹物体。首次安装或工具侧发生变化时，先标定工具质量和质心。已有与当前装配一致的有效结果可复用；无传感器时跳过。
+
+```bash
+# 示例：两个终端分别运行，传感器名对应 config/paxini_driver/px6d_right.yaml
+ros2 launch paxini_driver px6d.launch.py arm:=px6d_right
+ros2 run paxini_driver calibrate --arm px6d_right run
+```
+
+`run` 会控制机械臂运动。待其完成并写入标定文件后，再启动下一步。详见 [PaXini 标定说明](src/paxini_driver/README.md#4-独立标定程序)。
+
+**⑦ 关节重力与静摩擦联合标定**：拟合时自动读取该臂的 PaXini 标定结果。无有效结果时使用 URDF 名义值，有手动附件配置则在名义值上合成。无需手动累加已被传感器测到的附件。
 
 ```bash
 ros2 run piper_gravity web --port 8091   # 浏览器打开 http://127.0.0.1:8091/
 ```
 
-逐臂执行 `J1 → J6` 队列，结果保存到 `gravity_config`，并请求驱动重新加载。原理与命令行方式见 [重力标定 README](src/piper_gravity/README.md)。
+工作台默认全选，按 `J6 → J5 → J4 → J3 → J2 → J1` 采集六轴静摩擦。J1 绕竖直轴转动，J6 按末端质心计算重力；重力矩变化足够的轴参与联合拟合。整批完成后将末端参数、关节系数和静摩擦估计一起保存到 `gravity_config`，并请求驱动重新加载。详见 [重力标定 README](src/piper_gravity/README.md)。
 
-**⑦ 关节与夹爪摩擦标定**：
+**⑧ 关节动摩擦、周期谐波与夹爪摩擦标定**：关节扫描要扣除重力矩，先确认驱动已加载第 ⑦ 步的新模型。
 
 ```bash
 ros2 run piper_friction web --port 8090  # 关节：http://127.0.0.1:8090/  夹爪/示教手柄：http://127.0.0.1:8090/gripper.html
@@ -194,13 +204,12 @@ ros2 run piper_friction web --port 8090  # 关节：http://127.0.0.1:8090/  夹�
 
 依次标定 `J1 → J6` 与夹爪（示教手柄同样适用），结果保存到 `friction_config`。采集开始时 `friction_scale` 会在驱动内存中被临时置 `0`；标定结束后在页面点击“恢复 0.85”，或重启驱动恢复臂文件中的值。详见 [摩擦标定 README](src/piper_friction/README.md)。
 
-**⑧ 验证**：重启驱动，确认不再出现 `not calibrated` 警告；在 Dashboard 中确认各臂在线且零力拖动手感正常。
+**⑨ 验证**：重启驱动，确认不再出现 `not calibrated` 警告；在 Dashboard 中确认各臂在线且零力拖动手感正常。
 
-**⑨ 外设与任务配置**（仅涉及本机实际安装的设备；本机文件不进 git）：
+**⑩ 其他外设与任务配置**（仅涉及本机实际安装的设备；本机文件不进 git）：
 
 | 设备 / 功能 | 本机设备与标定 | 包内静态配置 | 标定命令 |
 |---|---|---|---|
-| PX6D 六维力传感器 | `config/paxini_driver/*.yaml` → `config/calibration/` | [px6d.yaml](src/paxini_driver/config/px6d.yaml) | `ros2 run paxini_driver calibrate --arm <臂> run`，见 [README](src/paxini_driver/README.md) |
 | 腕部相机 | `config/wrist_camera/*.yaml` → `config/calibration/` | [board.yaml](src/wrist_camera/config/board.yaml) | `ros2 run wrist_camera calibrate --arm <臂>`，见 [README](src/wrist_camera/README.md) |
 | 头部相机 | `config/head_camera/*.yaml` → `config/calibration/` | [head_camera.yaml](src/head_camera/config/head_camera.yaml) | `ros2 run head_camera head_camera calibrate ...`，见 [README](src/head_camera/README.md) |
 | 示教耦合参数 | 启动参数 `pairs` | [bilateral_teaching.yaml](src/piper_teaching/config/bilateral_teaching.yaml) | — |

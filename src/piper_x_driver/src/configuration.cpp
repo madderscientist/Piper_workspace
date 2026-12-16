@@ -482,6 +482,9 @@ std::string FleetConfig::public_json(const ArmConfig & a) const {
     const RigidBody body = gm->effector_body(eff.mass_kg, eff.com_m);
     oss << ", \"gravity_payload\": {"
         << "\"added_mass_kg\": " << json_number(gm->added_mass_kg) << ", "
+        << "\"added_com_m\": " << (gm->added_com_m ? json_vec3(*gm->added_com_m) : "null") << ", "
+        << "\"calibrated_mass_kg\": " << (gm->calibrated_mass_kg ? json_number(*gm->calibrated_mass_kg) : "null") << ", "
+        << "\"calibrated_com_m\": " << (gm->calibrated_com_m ? json_vec3(*gm->calibrated_com_m) : "null") << ", "
         << "\"total_mass_kg\": " << json_number(body.mass_kg) << ", "
         << "\"com_m\": " << json_vec3(body.com_m) << ", "
         << "\"inertia_kg_m2\": [";

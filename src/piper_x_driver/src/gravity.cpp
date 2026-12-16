@@ -750,6 +750,20 @@ void ArmGravityModel::validate() const {
   if (!std::isfinite(added_mass_kg) || added_mass_kg < 0.0) {
     throw std::invalid_argument("Added gripper mass must be finite and non-negative");
   }
+  if (added_com_m && !std::all_of(added_com_m->begin(), added_com_m->end(),
+      [](double x) { return std::isfinite(x); })) {
+    throw std::invalid_argument("added_com_m must contain three finite coordinates");
+  }
+  if (calibrated_mass_kg.has_value() != calibrated_com_m.has_value()) {
+    throw std::invalid_argument("Calibrated terminal mass and COM must be provided together");
+  }
+  if (calibrated_mass_kg && (!std::isfinite(*calibrated_mass_kg) || *calibrated_mass_kg <= 0)) {
+    throw std::invalid_argument("Calibrated terminal mass must be finite and positive");
+  }
+  if (calibrated_com_m && !std::all_of(calibrated_com_m->begin(), calibrated_com_m->end(),
+      [](double x) { return std::isfinite(x); })) {
+    throw std::invalid_argument("calibrated_com_m must contain three finite coordinates");
+  }
   for (const auto & kv : joints) {
     if (kv.first < 1 || kv.first > 6) {
       throw std::invalid_argument("Joint index must be in 1..6");
@@ -769,21 +783,21 @@ JointGravityModel ArmGravityModel::joint(int index) const {
 ArmGravityModel ArmGravityModel::for_effector(const std::string & model) const {
   auto terminal = terminal_for_model(model);
   ArmGravityModel copy = *this;
-  if (!terminal.has_value() || !terminal->payload_link.has_value()) {
-    copy.effector_model.clear();
+  copy.effector_model = terminal && terminal->payload_link ? terminal->model : "";
+  if (copy.effector_model.empty() || (!effector_model.empty() && effector_model != copy.effector_model)) {
     copy.added_mass_kg = 0.0;
-    return copy;
+    copy.added_com_m.reset();
+    copy.calibrated_mass_kg.reset();
+    copy.calibrated_com_m.reset();
   }
-  const double mass =
-    (effector_model.empty() || effector_model == terminal->model) ? added_mass_kg : 0.0;
-  copy.effector_model = terminal->model;
-  copy.added_mass_kg = mass;
   return copy;
 }
 
 ArmGravityModel ArmGravityModel::with_added_mass(double mass_kg) const {
   ArmGravityModel copy = *this;
   copy.added_mass_kg = mass_kg;
+  copy.calibrated_mass_kg.reset();
+  copy.calibrated_com_m.reset();
   copy.validate();
   return copy;
 }
@@ -804,6 +818,9 @@ RigidBody ArmGravityModel::effector_body(
   const std::string & end_effector) const
 {
   const std::string name = effector_model.empty() ? end_effector : effector_model;
+  if (calibrated_mass_kg) {
+    return terminal_body(name, 0.0, calibrated_mass_kg, calibrated_com_m);
+  }
   std::optional<double> m = mass_kg;
   std::optional<Vec3> c = com_m;
   if (effector_model.empty()) {
@@ -815,7 +832,7 @@ RigidBody ArmGravityModel::effector_body(
     }
   }
   const std::string resolved = terminal_for_model(name).has_value() ? name : "teaching_handle";
-  return terminal_body(resolved, added_mass_kg, m, c);
+  return terminal_body(resolved, added_mass_kg, m, c, added_com_m);
 }
 
 Vec6 ArmGravityModel::torques(
@@ -955,7 +972,29 @@ Vec6 max_critical_kd(
   Vec6 inertias = term.has_value()
     ? term->max_joint_inertia_kg_m2
     : terminal_for_model("teaching_handle")->max_joint_inertia_kg_m2;
-  if (term.has_value() && term->payload_link.has_value() && added_mass != 0.0) {
+  if (term && gravity_model && gravity_model->calibrated_mass_kg) {
+    const auto nominal = term->body();
+    const auto actual = gravity_model->effector_body(std::nullopt, std::nullopt, eff);
+    const auto about_origin = [](const RigidBody & body) -> Eigen::Matrix3d {
+      const Eigen::Map<const Eigen::Vector3d> c(body.com_m.data());
+      return Eigen::Map<const Eigen::Matrix3d>(&body.inertia[0][0]) +
+        body.mass_kg * (c.squaredNorm() * Eigen::Matrix3d::Identity() - c * c.transpose());
+    };
+    const Eigen::Matrix3d delta = about_origin(actual) - about_origin(nominal);
+    const double dm = std::max(0.0, actual.mass_kg - nominal.mass_kg);
+    const double dh = (
+      actual.mass_kg * Eigen::Map<const Eigen::Vector3d>(actual.com_m.data()) -
+      nominal.mass_kg * Eigen::Map<const Eigen::Vector3d>(nominal.com_m.data())).norm();
+    const double di = Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(delta).eigenvalues().maxCoeff();
+    // Bound the parallel-axis increment by the remaining chain length; J6 is coaxial.
+    const auto & xyz = load_arm_chain_model().joint_xyz;
+    double length = 0.0;
+    inertias[5] += std::max(0.0, delta(2, 2));
+    for (int j = 4; j >= 0; --j) {
+      length += Eigen::Map<const Eigen::Vector3d>(xyz[j + 1].data()).norm();
+      inertias[j] += std::max(0.0, dm * length * length + 2 * dh * length + di);
+    }
+  } else if (term.has_value() && term->payload_link.has_value() && added_mass != 0.0) {
     const auto & shape = term->components.at(*term->payload_link);
     Eigen::Matrix3d unit;
     for (int r = 0; r < 3; ++r) {
@@ -963,10 +1002,8 @@ Vec6 max_critical_kd(
         unit(r, c) = shape.inertia[r][c] / shape.mass_kg;
       }
     }
-    const double radius = std::sqrt(
-      shape.com_m[0] * shape.com_m[0] +
-      shape.com_m[1] * shape.com_m[1] +
-      shape.com_m[2] * shape.com_m[2]);
+    const Vec3 center = gravity_model->added_com_m.value_or(shape.com_m);
+    const double radius = std::hypot(center[0], center[1], center[2]);
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(unit);
     const double unit_max = eig.eigenvalues().maxCoeff();
     const auto & chain_xyz = load_arm_chain_model().joint_xyz;
@@ -982,7 +1019,7 @@ Vec6 max_critical_kd(
       const double arm_r = len_sum + radius;
       increment[j] = arm_r * arm_r + unit_max;
     }
-    increment[5] = unit(2, 2) + shape.com_m[0] * shape.com_m[0] + shape.com_m[1] * shape.com_m[1];
+    increment[5] = unit(2, 2) + center[0] * center[0] + center[1] * center[1];
     for (int j = 0; j < 6; ++j) {
       inertias[j] += added_mass * increment[j];
     }
@@ -1119,6 +1156,15 @@ ArmGravityModel load_gravity_model(const std::string & path) {
   if (data["added_mass_kg"] && !data["added_mass_kg"].IsNull()) {
     model.added_mass_kg = data["added_mass_kg"].as<double>();
   }
+  if (data["added_com_m"] && !data["added_com_m"].IsNull()) {
+    model.added_com_m = data["added_com_m"].as<Vec3>();
+  }
+  if (data["calibrated_mass_kg"] && !data["calibrated_mass_kg"].IsNull()) {
+    model.calibrated_mass_kg = data["calibrated_mass_kg"].as<double>();
+  }
+  if (data["calibrated_com_m"] && !data["calibrated_com_m"].IsNull()) {
+    model.calibrated_com_m = data["calibrated_com_m"].as<Vec3>();
+  }
   if (data["joints"]) {
     const YAML::Node raw_joints = data["joints"];
     if (!raw_joints.IsMap()) {
@@ -1174,6 +1220,17 @@ void save_gravity_model(const ArmGravityModel & model, const std::string & path)
   if (!model.effector_model.empty()) {
     out << YAML::Key << "effector_model" << YAML::Value << model.effector_model;
     out << YAML::Key << "added_mass_kg" << YAML::Value << model.added_mass_kg;
+    if (model.added_com_m) {
+      out << YAML::Key << "added_com_m" << YAML::Value << YAML::Flow << YAML::BeginSeq;
+      for (double x : *model.added_com_m) out << x;
+      out << YAML::EndSeq;
+    }
+    if (model.calibrated_mass_kg && model.calibrated_com_m) {
+      out << YAML::Key << "calibrated_mass_kg" << YAML::Value << *model.calibrated_mass_kg;
+      out << YAML::Key << "calibrated_com_m" << YAML::Value << YAML::Flow << YAML::BeginSeq;
+      for (double x : *model.calibrated_com_m) out << x;
+      out << YAML::EndSeq;
+    }
   }
   out << YAML::EndMap;
   std::ofstream ofs(target);

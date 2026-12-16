@@ -13,11 +13,11 @@ import rclpy
 from .collector import DEFAULT_PROBE_KP, ProbeCollectorNode, ProbeConfig
 from .identification import (
     GravityIdentificationReport,
-    identify_joint_gravity,
+    identify_arm_gravity,
     load_probe_samples_csv,
     save_probe_samples_csv,
 )
-from .model import ArmGravityModel, load_gravity_model, save_gravity_model
+from .model import ArmGravityModel, calibration_model, load_gravity_model, save_gravity_model
 
 
 def format_report(report: GravityIdentificationReport) -> str:
@@ -33,6 +33,7 @@ def format_report(report: GravityIdentificationReport) -> str:
         f'  Fs (85th pct)    = {report.static_friction_p85:.5f} Nm',
         f'Gravity Fit Residuals (RMSE):',
         f'  Nominal CAD RMSE = {report.rmse_cad:.5f} Nm',
+        f'  Prior model RMSE = {report.rmse_initial:.5f} Nm',
         f'  Calibrated RMSE  = {report.rmse_calibrated:.5f} Nm',
     ]
     return '\n'.join(lines)
@@ -40,13 +41,10 @@ def format_report(report: GravityIdentificationReport) -> str:
 
 def _fit_for_arm(by_joint, arm_model, fleet, arm_id, **kwargs):
     arm = fleet.arm(arm_id)
-    arm_model = arm_model.for_effector(fleet.effectors[arm.end_effector].model)
-    reports = {}
-    for joint, samples in sorted(by_joint.items()):
-        report = identify_joint_gravity(samples, **kwargs)
-        reports[joint] = report
-        arm_model = arm_model.with_joint(joint, report.model)
-    return arm_model, reports
+    eff = fleet.effectors[arm.end_effector]
+    current = calibration_model(arm_model, eff.model, arm_id, fleet.path.parent)
+    return identify_arm_gravity(
+        by_joint, current, mass_kg=eff.mass_kg, com_m=eff.com_m, **kwargs)
 
 
 def _sync_static_friction_to_yaml(

@@ -1,6 +1,7 @@
 """HTTP + ROS 2 workbench for the 5-step bidirectional gravity & static friction calibration workflow."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -19,7 +20,6 @@ import numpy as np
 from piper_x_driver.configuration import bounded, default_config_path, FleetConfig
 from piper_x_driver.gravity import (
     ArmGravityModel,
-    JointGravityModel,
     gravity_torques,
     save_gravity_model,
 )
@@ -33,6 +33,7 @@ from std_msgs.msg import String
 import yaml
 
 from .cli import _sync_static_friction_to_yaml
+from .model import calibration_model
 from .collector import (
     DEFAULT_PROBE_KP,
     JOINT_NAMES,
@@ -45,8 +46,9 @@ from .identification import (
     CSV_COLUMNS,
     GravityIdentificationReport,
     ProbeSample,
-    identify_joint_gravity,
+    identify_arm_gravity,
     parse_probe_samples_csv_reader,
+    pose_columns,
     save_probe_samples_csv,
 )
 
@@ -132,9 +134,6 @@ def format_probe_samples_csv_text(samples: Sequence[ProbeSample]) -> str:
     writer = csv.writer(buf)
     writer.writerow(CSV_COLUMNS)
     for s in samples:
-        qf = list(s.q_full[:6]) if len(s.q_full) >= 6 else [0.0] * 6
-        if len(s.q_full) < 6 and 1 <= s.joint <= 6:
-            qf[s.joint - 1] = s.q
         writer.writerow([
             f'{s.t:.6f}',
             int(s.joint),
@@ -145,7 +144,7 @@ def format_probe_samples_csv_text(samples: Sequence[ProbeSample]) -> str:
             f'{s.tau_meas:.8f}',
             f'{s.tau_kp:.8f}',
             f'{s.tau_gravity:.8f}',
-            *(f'{val:.8f}' for val in qf),
+            *pose_columns(s),
         ])
     return buf.getvalue()
 
@@ -172,7 +171,10 @@ def serialize_gravity_report(
             'angle_offset_deg': float(math.degrees(m.angle_offset)),
         },
         'metrics': {
+            'gravity_span': report.gravity_span,
+            'gravity_optimized': report.gravity_optimized,
             'rmse_cad': float(report.rmse_cad),
+            'rmse_initial': float(report.rmse_initial),
             'rmse_calibrated': float(report.rmse_calibrated),
             'static_friction_mean': float(report.static_friction_mean),
             'static_friction_p85': float(report.static_friction_p85),
@@ -186,6 +188,7 @@ def serialize_gravity_report(
             'tau_neg': [float(x) for x in d.tau_neg[idx]],
             'gravity_measured': [float(x) for x in d.gravity_measured[idx]],
             'gravity_cad': [float(x) for x in d.gravity_cad[idx]],
+            'gravity_initial': [float(x) for x in report.gravity_initial[idx]],
             'gravity_fitted': [float(x) for x in d.gravity_fitted[idx]],
             'stiction_profile': [float(x) for x in d.stiction_profile[idx]],
         },
@@ -217,7 +220,9 @@ class _ArmProbeRunner:
     pending_future: Any = None
     output_csv: str = ''
     fit_output: str = ''
+    torque_source: str = 'auto'
     samples: list[ProbeSample] = field(default_factory=list)
+    batch: dict[int, list[ProbeSample]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         total_segs = len(self.schedule)
@@ -254,7 +259,7 @@ class GravityWorkbenchNode(Node):
 
     def __init__(self, config_file: str | Path | None = None, **kwargs):
         super().__init__('piper_gravity_web', **kwargs)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         cfg_path = Path(config_file) if config_file else default_config_path()
         self.fleet = FleetConfig(cfg_path)
         self.arms_by_ns = {arm.namespace: arm for arm in self.fleet.arms}
@@ -311,7 +316,12 @@ class GravityWorkbenchNode(Node):
             for arm in self.fleet.arms
         }
 
+        self.fit_pool = ThreadPoolExecutor(thread_name_prefix='gravity-fit')
         self.create_timer(0.01, self._tick_probe)
+
+    def destroy_node(self) -> None:
+        self.fit_pool.shutdown(wait=True, cancel_futures=True)
+        super().destroy_node()
 
     @property
     def probe_phase(self) -> str:
@@ -357,28 +367,14 @@ class GravityWorkbenchNode(Node):
                 j_idx = runner.config.joint - 1
                 dq_val = vel[j_idx]
                 if elapsed >= 0.4 * seg.duration and abs(dq_val) <= 0.03:
-                    assert runner.config.kd is not None
                     ctrl_state = self.control_states.get(ns, {})
-                    kp_vec = ctrl_state.get('applied_kp')
-                    kd_vec = ctrl_state.get('applied_kd')
-                    kp_cmd = (
-                        float(kp_vec[j_idx])
-                        if isinstance(kp_vec, list) and len(kp_vec) >= 6 and float(kp_vec[j_idx]) > 0.0
-                        else runner.config.kp[j_idx]
-                    )
-                    kd_cmd = (
-                        float(kd_vec[j_idx])
-                        if isinstance(kd_vec, list) and len(kd_vec) >= 6 and float(kd_vec[j_idx]) >= 0.0
-                        else runner.config.kd[j_idx]
-                    )
-                    kp_real, kd_real = realized_gains(
-                        runner.config.joint, kp_cmd, kd_cmd,
-                    )
+                    kp_real, kd_real = runner.config.feedback_gains(
+                        ctrl_state.get('applied_kp'), ctrl_state.get('applied_kd'))
                     q_val = pos[j_idx]
                     eff_kw = self.effector_kwargs.get(ns, {})
                     arm_obj = self.arms_by_ns.get(ns)
                     g_model = self.arm_models.get(arm_obj.id) if arm_obj is not None else None
-                    # Fit baseline: nominal effector plus configured added_mass_kg, no joint calibration.
+                    # The nominal CSV curve is diagnostic, not the fit's starting point.
                     g_torques = replace(g_model or ArmGravityModel(), joints={}).torques(
                         pos[:6], **eff_kw)
                     g_vec = ctrl_state.get('gravity_torque')
@@ -462,6 +458,7 @@ class GravityWorkbenchNode(Node):
         configs: ProbeConfig | Sequence[ProbeConfig],
         output_csv: str = '',
         fit_output: str = '',
+        torque_source: str = 'auto',
     ) -> dict[str, Any]:
         queue = [configs] if isinstance(configs, ProbeConfig) else list(configs)
         if not queue:
@@ -476,7 +473,7 @@ class GravityWorkbenchNode(Node):
             runner = self.runners[ns]
             if runner.phase in (
                 'waiting_feedback', 'zeroing_compensation', 'enabling',
-                'setting_mode', 'running', 'restoring_compensation',
+                'setting_mode', 'running', 'restoring_compensation', 'fitting',
             ):
                 raise ValueError(f'{ns} already has an active probe; stop it first')
             arm = self.arms_by_ns[ns]
@@ -485,6 +482,7 @@ class GravityWorkbenchNode(Node):
             runner.saved_gravity_scale = float(cfg_dict.get('gravity_scale', arm.gravity_scale))
             runner.saved_friction_scale = float(cfg_dict.get('friction_scale', arm.friction_scale))
             runner.queue = queue
+            runner.batch = {}
             runner.queue_index = 0
             runner.config = queue[0]
             runner.phase = 'waiting_feedback'
@@ -496,6 +494,7 @@ class GravityWorkbenchNode(Node):
             runner.samples = []
             runner.output_csv = output_csv.strip()
             runner.fit_output = fit_output.strip()
+            runner.torque_source = torque_source
             self.active_namespace = ns
             self.samples = runner.samples
         return self.status_payload()
@@ -617,15 +616,26 @@ class GravityWorkbenchNode(Node):
             g_scale = float(config.get('gravity_scale', arm.gravity_scale))
             f_scale = float(config.get('friction_scale', arm.friction_scale))
             runner = self.runners[arm.namespace]
-            if runner.phase == 'restoring_compensation':
+            if runner.phase in ('restoring_compensation', 'fitting'):
                 g_scale, f_scale = runner.saved_gravity_scale, runner.saved_friction_scale
         return self.request_compensation_scales(arm.namespace, g_scale, f_scale)
 
+    def _start_fit_locked(self, ns: str, runner: _ArmProbeRunner) -> None:
+        arm_id = self.arms_by_ns[ns].id
+        runner.phase = 'fitting'
+        runner.pending_future = self.fit_pool.submit(
+            self._fit_batch, runner.batch, arm_id, runner.torque_source)
+
     def _tick_probe(self) -> None:
-        completed_jobs: list[tuple[list[ProbeSample], ProbeConfig, str, str, bool]] = []
+        completed_jobs = []
+        csv_jobs = []
 
         with self.lock:
             for ns, runner in self.runners.items():
+                if runner.phase == 'fitting':
+                    if runner.pending_future.done():
+                        completed_jobs.append((ns, runner.pending_future, runner.fit_output))
+                    continue
                 if runner.phase not in (
                     'waiting_feedback', 'zeroing_compensation', 'enabling',
                     'setting_mode', 'running', 'restoring_compensation',
@@ -758,12 +768,13 @@ class GravityWorkbenchNode(Node):
                     runner.current_kind = ''
                     self._publish_mit_locked(cfg, runner.anchor, runner.current_q_des, 0.0)
                     finished_samples = list(runner.samples)
-                    finished_cfg = cfg
                     arm_id = self.arms_by_ns[cfg.namespace].id
                     self.joint_samples.setdefault(arm_id, {})[cfg.joint] = finished_samples
+                    runner.batch[cfg.joint] = finished_samples
                     multi = len(runner.queue) > 1
                     out_csv = self._csv_path_for_joint(runner.output_csv, cfg.joint, multi)
-                    out_fit = runner.fit_output
+                    if out_csv:
+                        csv_jobs.append((ns, finished_samples, out_csv))
 
                     if runner.queue_index + 1 < len(runner.queue):
                         runner.queue_index += 1
@@ -778,9 +789,7 @@ class GravityWorkbenchNode(Node):
                         if ns == self.active_namespace:
                             self.samples = runner.samples
                         self._start_schedule_locked(runner, runner.config)
-                        has_next_joint = True
                     else:
-                        has_next_joint = False
                         cfg_client = self.config_clients[ns]
                         if cfg_client.service_is_ready():
                             arm = self.arms_by_ns[ns]
@@ -799,35 +808,39 @@ class GravityWorkbenchNode(Node):
                             ))
                             runner.phase = 'restoring_compensation'
                         else:
-                            runner.phase = 'completed'
-
-                    completed_jobs.append((finished_samples, finished_cfg, out_csv, out_fit, has_next_joint))
+                            self._start_fit_locked(ns, runner)
 
                 elif runner.phase == 'restoring_compensation':
                     assert runner.anchor is not None
                     self._publish_mit_locked(cfg, runner.anchor, runner.current_q_des, 0.0)
                     if runner.pending_future is None or not runner.pending_future.done():
                         continue
-                    runner.phase = 'completed'
+                    response = runner.pending_future.result()
+                    if response is None or not response.success:
+                        runner.error = f'恢复补偿失败: {getattr(response, "message", "no response")}'
+                        self.get_logger().error(runner.error)
+                    self._start_fit_locked(ns, runner)
 
-        for finished_samples, finished_cfg, out_csv, out_fit, has_next_joint in completed_jobs:
+        for ns, samples, path in csv_jobs:
             try:
-                if out_csv:
-                    save_probe_samples_csv(finished_samples, out_csv)
-                arm_id = self.arms_by_ns[finished_cfg.namespace].id
-                self.run_fit(
-                    finished_samples,
-                    arm_id=arm_id,
-                    output_yaml=out_fit if (out_fit and not has_next_joint) else None,
-                )
-                if out_fit and has_next_joint:
-                    with self.lock:
-                        save_gravity_model(self.arm_models[arm_id], out_fit)
-            except Exception as error:
+                save_probe_samples_csv(samples, path)
+            except OSError as error:
+                self.get_logger().error(f'{ns} probe CSV: {error}')
                 with self.lock:
-                    self.runners[finished_cfg.namespace].error = (
-                        f'J{finished_cfg.joint} auto-fit warning: {error}'
-                    )
+                    self.runners[ns].error = str(error)
+        for ns, future, output in completed_jobs:
+            arm_id = self.arms_by_ns[ns].id
+            with self.lock:
+                runner = self.runners[ns]
+                if runner.pending_future is not future:
+                    continue  # Stopped or restarted while the batch was being fitted.
+                try:
+                    model, reports = future.result()
+                    self._store_fit(arm_id, model, reports, output)
+                    runner.phase = 'completed'
+                except (ValueError, RuntimeError, OSError, ArithmeticError) as error:
+                    self._fail_probe_locked(runner, f'{arm_id} joint fit: {error}')
+                runner.pending_future = None
 
     def _check_enable_or_mit_locked(
         self, runner: _ArmProbeRunner, cfg: ProbeConfig, status: ArmStatus,
@@ -890,31 +903,45 @@ class GravityWorkbenchNode(Node):
     ) -> dict[str, Any]:
         if not samples:
             raise ValueError('No gravity probe samples provided')
-        joint = samples[0].joint
+        by_joint: dict[int, list[ProbeSample]] = {}
+        for sample in samples:
+            by_joint.setdefault(sample.joint, []).append(sample)
+        with self.lock:
+            self.joint_samples.setdefault(arm_id, {}).update(by_joint)
+        updated, reports = self._fit_batch(by_joint, arm_id, torque_source, grid_step, trim_ratio)
+        if update_friction_yaml:
+            _sync_static_friction_to_yaml(
+                Path(update_friction_yaml), arm_id,
+                {j: report.model.static_friction for j, report in reports.items()})
+        return self._store_fit(arm_id, updated, reports, output_yaml)
+
+    def _fit_batch(
+        self, by_joint: dict[int, list[ProbeSample]], arm_id: str, torque_source: str,
+        grid_step: float = 0.005, trim_ratio: float = 0.08,
+    ) -> tuple[ArmGravityModel, dict[int, GravityIdentificationReport]]:
         with self.lock:
             arm = self.fleet.arm(arm_id)
             config = self.control_states.get(arm.namespace, {}).get('configuration', {})
             model_name = config.get('effector', {}).get('model') or self.fleet.effectors[arm.end_effector].model
-            current_model = self.arm_models.get(arm_id, ArmGravityModel(arm_id=arm_id)).for_effector(model_name)
-            self.joint_samples.setdefault(arm_id, {})[joint] = list(samples)
-        report = identify_joint_gravity(
-            samples, torque_source=torque_source, grid_step=grid_step, trim_ratio=trim_ratio)
-        reports = {report.joint: report}
-        updated_model = current_model.with_joint(report.joint, report.model)
+            current_model = self.arm_models.get(arm_id, ArmGravityModel(arm_id=arm_id))
+            effector = self.effector_kwargs[arm.namespace]
+        current_model = calibration_model(current_model, model_name, arm_id, self.fleet.path.parent)
+        return identify_arm_gravity(
+            by_joint, current_model, **effector,
+            torque_source=torque_source, grid_step=grid_step, trim_ratio=trim_ratio)
+
+    def _store_fit(
+        self, arm_id: str, updated_model: ArmGravityModel,
+        reports: dict[int, GravityIdentificationReport], output_yaml: str | Path | None,
+    ) -> dict[str, Any]:
         with self.lock:
-            self.arm_models[arm_id] = updated_model
-            self.fleet.gravity_models[arm_id] = updated_model
             if output_yaml:
                 save_gravity_model(updated_model, Path(output_yaml))
-            if update_friction_yaml:
-                _sync_static_friction_to_yaml(
-                    Path(update_friction_yaml),
-                    arm_id,
-                    {j: report.model.static_friction for j, report in reports.items()},
-                )
+            self.arm_models[arm_id] = updated_model
+            self.fleet.gravity_models[arm_id] = updated_model
             for j, report in reports.items():
                 self.joint_fits.setdefault(arm_id, {})[j] = serialize_gravity_report(report, updated_model)
-            payload = self.joint_fits[arm_id][joint]
+            payload = self.joint_fits[arm_id][next(reversed(reports))]
             for j_payload in self.joint_fits[arm_id].values():
                 j_payload['yaml_text'] = payload['yaml_text']
             self.latest_fit = payload
@@ -928,18 +955,9 @@ class GravityWorkbenchNode(Node):
         torque_source: str = 'auto',
         output_yaml: str | Path | None = None,
     ) -> dict[str, Any]:
-        last_payload: dict[str, Any] = {}
-        for j in range(1, 7):
-            demo_samples = synthesize_demo_probe_samples(joint=j)
-            with self.lock:
-                self.joint_samples.setdefault(arm_id, {})[j] = demo_samples
-                self.samples = demo_samples
-            last_payload = self.run_fit(
-                demo_samples,
-                arm_id=arm_id,
-                torque_source=torque_source,
-                output_yaml=output_yaml if j == 6 else None,
-            )
+        demo_samples = [s for j in range(6, 0, -1) for s in synthesize_demo_probe_samples(joint=j)]
+        last_payload = self.run_fit(
+            demo_samples, arm_id=arm_id, torque_source=torque_source, output_yaml=output_yaml)
         with self.lock:
             return {
                 'arm_id': arm_id,
@@ -965,6 +983,7 @@ class GravityWorkbenchNode(Node):
                     if pos is not None else (0.0,) * 6
                 )
                 arm_model = self.arm_models.get(arm.id, ArmGravityModel(arm_id=arm.id))
+                body = arm_model.effector_body(**self.effector_kwargs[ns])
                 g_cal = (
                     arm_model.torques(pos[:6], **self.effector_kwargs.get(ns, {}))
                     if pos is not None else (0.0,) * 6
@@ -987,7 +1006,14 @@ class GravityWorkbenchNode(Node):
                     'gravity_scale_applied': ctrl.get('gravity_scale_applied', arm.gravity_scale),
                     'friction_scale_applied': ctrl.get('friction_scale_applied', arm.friction_scale),
                     'probe_phase': self.runners[ns].phase,
-                    'calibrated_joints': sorted(self.arm_models.get(arm.id, ArmGravityModel(arm.id)).joints.keys()),
+                    'calibrated_joints': sorted(arm_model.joints),
+                    'static_friction': {j: model.static_friction for j, model in arm_model.joints.items()},
+                    'terminal': {
+                        'source': ('calibrated' if arm_model.calibrated_mass_kg is not None
+                                   else 'manual' if arm_model.added_mass_kg else 'urdf'),
+                        'mass_kg': body.mass_kg,
+                        'com_m': body.com_m,
+                    },
                 })
 
             probes_by_ns = {ns: runner.to_dict() for ns, runner in self.runners.items()}
@@ -1120,6 +1146,7 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
                     configs,
                     output_csv=str(body.get('output_csv', '')),
                     fit_output=str(body.get('fit_output', '')),
+                    torque_source=str(body.get('torque_source', 'auto')),
                 )
                 self._send_json(200, {'ok': True, 'status': payload})
                 return
@@ -1169,8 +1196,6 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
                     samples = parse_probe_samples_csv_text(str(body.get('csv_text', '')))
                     with self.node.lock:
                         self.node.samples = samples
-                        if samples:
-                            self.node.joint_samples.setdefault(arm_id, {})[samples[0].joint] = samples
                 else:
                     req_joint = body.get('joint')
                     with self.node.lock:

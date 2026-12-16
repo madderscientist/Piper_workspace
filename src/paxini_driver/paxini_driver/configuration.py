@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import fcntl
+import logging
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -50,6 +52,8 @@ def resolve_sensor_configs(
     selector: str = "",
     config_file: Optional[str] = None,
     sensor_dir: Optional[str] = None,
+    *,
+    allow_empty: bool = False,
 ) -> List[dict[str, Any]]:
     """按传感器名或机械臂 id 选择本机传感器；空或 all 表示全部。"""
     raw = yaml.safe_load(source_config_path(config_file).read_text()) or {}
@@ -74,9 +78,48 @@ def resolve_sensor_configs(
                 "calibration_poses": raw.get("calibration_poses") or [],
             }
         )
-    if not entries:
+    if not entries and not allow_empty:
         raise ValueError(f"No PX6D sensor matches '{selector}' in {directory}")
     return entries
+
+
+def calibrated_tool(
+    arm_id: str, sensor_dir: Path,
+) -> tuple[float, tuple[float, ...]] | None:
+    """Return the complete downstream tool mass and COM in link6, without starting ROS."""
+    logger = logging.getLogger(__name__)
+    try:
+        entries = [
+            entry for entry in resolve_sensor_configs(
+                arm_id, sensor_dir=str(sensor_dir), allow_empty=True)
+            if entry["arm_id"] == arm_id and entry["calibration_file"]
+        ]
+        if not entries:
+            return None
+        if len(entries) != 1:
+            raise ValueError("multiple sensors configured for one arm")
+        entry = entries[0]
+        path = Path(entry["calibration_file"])
+        if not path.is_file():
+            return None
+        quality = entry.get("calibration_quality", {})
+        if not isinstance(quality, dict):
+            raise ValueError(f"{path}: invalid calibration quality")
+        if not quality.get("mass_identifiable", True) or not quality.get("com_identifiable", True):
+            raise ValueError(f"{path}: unidentifiable tool mass or COM")
+        mass = float(entry["tool_mass_kg"])
+        com, offset = entry["tool_com_m"], entry["sensor_offset_m"]
+        if (not math.isfinite(mass) or mass <= 0
+                or not isinstance(com, list) or len(com) != 3
+                or not isinstance(offset, list) or len(offset) != 3):
+            raise ValueError(f"{path}: invalid tool mass, COM or sensor offset")
+        center = tuple(float(c) + float(d) for c, d in zip(com, offset))
+        if not all(math.isfinite(v) for v in center):
+            raise ValueError(f"{path}: non-finite tool COM")
+        return mass, center
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as error:
+        logger.warning("%s: cannot load calibrated tool: %s", arm_id, error)
+        return None
 
 
 def _update_yaml(target: Path, update: Callable[[dict[str, Any]], None]) -> Path:
