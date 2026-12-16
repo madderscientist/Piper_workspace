@@ -345,10 +345,11 @@ void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
         (offset_ramp_s > 0.0) ? 0.0 : adaptive_stiffness_scale_val;
       gravity_updated = clock_();
       reset_dynamics_state(false);
+      Vec6 spring_tau{};
       const MitTarget first_cmd = cartesian_mit_target.has_value()
-        ? compute_cartesian_mit(*cartesian_mit_target, sample)
+        ? compute_cartesian_mit(*cartesian_mit_target, sample, spring_tau)
         : *mit_target;
-      send_mit(first_cmd, sample);
+      send_mit(first_cmd, sample, true, spring_tau);
     }
   }
   arm_.mode(next_mode);
@@ -556,8 +557,10 @@ void Controller::set_admittance_config(const CartesianAdmittanceConfig & cfg) no
 }
 
 MitTarget Controller::compute_cartesian_mit(
-  const CartesianMitTarget & cart, const Feedback & sample)
+  const CartesianMitTarget & cart, const Feedback & sample,
+  Vec6 & spring_tau)
 {
+  spring_tau = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 q_meas{};
   Vec6 q_eff{};
   for (int i = 0; i < 6; ++i) {
@@ -718,11 +721,15 @@ MitTarget Controller::compute_cartesian_mit(
   const Eigen::Matrix<double, 6, 1> v_ee = j_mat * dq_vec;
 
   Eigen::Matrix<double, 6, 1> wrench_net;
-  wrench_net.head<3>() =
-    kp_vec.head<3>().cwiseProduct(p_des - p_curr) -
+  wrench_net.head<3>() = kp_vec.head<3>().cwiseProduct(p_des - p_curr);
+  wrench_net.tail<3>() = kp_vec.tail<3>().cwiseProduct(e_r);
+
+  Eigen::Map<Eigen::Matrix<double, 6, 1>>(spring_tau.data()) =
+    j_mat.transpose() * wrench_net;
+
+  wrench_net.head<3>() -=
     damped_block_wrench(a_vv, d_v_vec, v_ee.head<3>() - twist_ff.head<3>());
-  wrench_net.tail<3>() =
-    kp_vec.tail<3>().cwiseProduct(e_r) -
+  wrench_net.tail<3>() -=
     damped_block_wrench(a_ww, d_w_vec, v_ee.tail<3>() - twist_ff.tail<3>());
 
   Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_net;
@@ -908,7 +915,8 @@ void Controller::update_wrench_estimate(
 }
 
 void Controller::send_mit(
-  const MitTarget & command, const Feedback & sample, bool compute_wrench)
+  const MitTarget & command, const Feedback & sample,
+  bool compute_wrench, const Vec6 & spring_tau)
 {
   std::optional<double> eff_mass;
   std::optional<Vec3> eff_com;
@@ -981,11 +989,12 @@ void Controller::send_mit(
     if (!active_imp[i]) {
       continue;
     }
-    if (has_ref_vel) {
+    if (is_cart_mit) {
+      const double stiction_kp = (kp[i] > 0.0) ? kp[i] : effective_kp[i];
+      stiction_errors[i] = spring_tau[i] / stiction_kp;
       stiction_target_vels[i] = command.velocity[i];
-    } else if (is_cart_mit) {
-      stiction_errors[i] =
-        (effective_kp[i] * position_errors[i] + command.torque[i]) / std::max(kp[i], 1e-6);
+    } else if (has_ref_vel) {
+      stiction_target_vels[i] = command.velocity[i];
     } else {
       stiction_errors[i] = position_errors[i];
       stiction_target_vels[i] = target_velocities[i];
@@ -1116,9 +1125,10 @@ Feedback Controller::watchdog(bool compute_wrench) {
       sample = healthy();
       const double now = clock_();
       MitTarget command;
+      Vec6 spring_tau{};
       const bool fresh_rx = mit_received.has_value() && (now - *mit_received <= 0.2);
       if (fresh_rx && cartesian_mit_target.has_value()) {
-        command = compute_cartesian_mit(*cartesian_mit_target, *sample);
+        command = compute_cartesian_mit(*cartesian_mit_target, *sample, spring_tau);
       } else if (fresh_rx && mit_target.has_value()) {
         command = *mit_target;
       } else {
@@ -1137,7 +1147,7 @@ Feedback Controller::watchdog(bool compute_wrench) {
             arm_.mode("hold");
             return *sample;
           }
-          send_mit(command, *sample, compute_wrench);
+          send_mit(command, *sample, compute_wrench, spring_tau);
           arm_.mode("mit");
           hold_reason.clear();
           return *sample;
@@ -1148,7 +1158,7 @@ Feedback Controller::watchdog(bool compute_wrench) {
         return *sample;
       }
       mit_ready = true;
-      send_mit(command, *sample, compute_wrench);
+      send_mit(command, *sample, compute_wrench, spring_tau);
       hold_reason.clear();
     } catch (const std::exception & error) {
       hold_reason = error.what();

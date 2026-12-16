@@ -904,6 +904,104 @@ TEST(PiperXDriverCppTest, CartesianDecoupledDampingAndAdmittance) {
   EXPECT_LT(prev_err, 0.05);
 }
 
+TEST(PiperXDriverCppTest, CartesianAdmittanceBreakawayStictionAndDampingIsolation) {
+  const Vec6 base_kp{{17.0, 16.0, 15.0, 4.0, 3.0, 3.0}};
+  const Vec6 base_kd{{6.0, 6.0, 3.0, 0.6, 0.4, 0.1}};
+  const Vec3 tool_off{{0.0, 0.0, 0.14}};
+  const std::array<double, 7> start_pos{{0.2, 0.9, -1.1, 0.3, -0.5, 0.4, 0.0}};
+  const Vec6 q_now{{start_pos[0], start_pos[1], start_pos[2], start_pos[3], start_pos[4], start_pos[5]}};
+
+  JointFrictionModel j2;
+  j2.fc = 0.411633;
+  j2.fs = 0.829241;
+  j2.vs = 0.141181;
+  j2.delta = 2.0;
+  j2.fv = 0.811525;
+  j2.v0 = 0.0294;
+  j2.vr = 0.170634;
+  ArmFrictionModel fm;
+  fm.joints[2] = j2;
+
+  const FkResult fk0 = fast_fk(q_now, tool_off);
+  Eigen::Matrix3d r0;
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      r0(r, c) = fk0.rots[5][r][c];
+    }
+  }
+  const Eigen::Quaterniond q0(r0);
+  Eigen::Matrix<double, 6, 6> j_mat;
+  for (int i = 0; i < 6; ++i) {
+    const Eigen::Vector3d z_i(fk0.axes[i][0], fk0.axes[i][1], fk0.axes[i][2]);
+    const Eigen::Vector3d r_i(
+      fk0.centers[6][0] - fk0.origins[i][0],
+      fk0.centers[6][1] - fk0.origins[i][1],
+      fk0.centers[6][2] - fk0.origins[i][2]);
+    j_mat.block<3, 1>(0, i) = z_i.cross(r_i);
+    j_mat.block<3, 1>(3, i) = z_i;
+  }
+
+  auto run_tail = [&](double final_j2_vel) {
+    MockArm arm("can0");
+    arm.pos_ = start_pos;
+    arm.status_.ctrl_mode = 1;
+    arm.status_.mode_feedback = 6;
+    double now = 1.0;
+
+    Controller ctrl(
+      arm, [&] { return now; }, std::nullopt, 0.0, std::nullopt, 0.88, fm,
+      0.05, 0.02, 5.0, 0.0, 0.08, 3.0, 0.0, base_kp, base_kd);
+    CartesianAdmittanceConfig adm;
+    adm.enabled = true;
+    ctrl.set_admittance_config(adm);
+    ctrl.start_mit();
+
+    CartesianMitTarget cmd;
+    cmd.position = {{fk0.centers[6][0], fk0.centers[6][1], fk0.centers[6][2] - 0.003}};
+    cmd.quat_wxyz = {{q0.w(), q0.x(), q0.y(), q0.z()}};
+    cmd.tool_offset = tool_off;
+    cmd.kp = {{650.0, 650.0, 650.0, 4.8, 4.8, 4.8}};
+    ctrl.cartesian_mit(cmd);
+
+    for (int k = 0; k < 180; ++k) {
+      now += 0.005;
+      if (k % 4 == 0) {
+        ctrl.cartesian_mit(cmd);
+      }
+      if (k == 179) {
+        arm.vel_[1] = final_j2_vel;
+      }
+      ctrl.watchdog(false);
+    }
+
+    const double v_ref = arm.mit_out_->velocity[1];
+    const double tau_s = 800.0 * j_mat(2, 1) *
+      (ctrl.admittance().ref_position().z() - fk0.centers[6][2]);
+    const double tau_cmd_no_kd =
+      arm.mit_out_->kp[1] * (arm.mit_out_->position[1] - q_now[1]) +
+      arm.mit_out_->torque[1];
+    const double tau_total =
+      tau_cmd_no_kd + arm.mit_out_->kd[1] * (arm.mit_out_->velocity[1] - final_j2_vel);
+    const double tau_imp = tau_cmd_no_kd - ctrl.friction[1];
+    return std::tuple{v_ref, tau_s, ctrl.friction[1], tau_total, tau_imp};
+  };
+
+  // 1. 导纳二阶低通速度前馈衰减到极小非零尾段时，纯弹簧力矩仍驱动破静摩擦补偿并实际输出破静摩擦力矩
+  const auto [v_ref, tau_s, f_zero, total_zero, imp_zero] = run_tail(0.0);
+  ASSERT_GT(std::abs(v_ref), 1e-9);
+  ASSERT_LT(std::abs(v_ref), 1e-4);
+  ASSERT_LT(tau_s, j2.fs);
+  EXPECT_NEAR(f_zero, 0.88 * j2.torque(q_now[1], v_ref, tau_s / base_kp[1], v_ref), 1e-9);
+  EXPECT_GT(total_zero, j2.fs);
+
+  // 2. 实测关节速度只影响软件阻尼阻抗，绝不泄漏到笛卡尔静摩擦补偿
+  const auto [v_pos, s_pos, f_pos, total_pos, imp_pos] = run_tail(0.02);
+  const auto [v_neg, s_neg, f_neg, total_neg, imp_neg] = run_tail(-0.02);
+  EXPECT_NEAR(f_pos, f_zero, 1e-9);
+  EXPECT_NEAR(f_neg, f_zero, 1e-9);
+  EXPECT_GT(std::abs(imp_pos - imp_neg), 1e-6);
+}
+
 TEST(PiperXDriverCppTest, EffectorCalibrationSafetyGatesAndConfigureProtocol) {
   if (!rclcpp::ok()) {
     rclcpp::init(0, nullptr);

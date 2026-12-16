@@ -195,7 +195,8 @@ private:
   Vec6 update_target_velocity(const Vec6 & target_position, double elapsed);
   MitTarget gravity_command(const Feedback & sample) const;
   MitTarget compute_cartesian_mit(
-    const CartesianMitTarget & cart, const Feedback & sample);
+    const CartesianMitTarget & cart, const Feedback & sample,
+    Vec6 & spring_tau);
   void update_wrench_estimate(
     const MitTarget & command,
     const Feedback & sample,
@@ -206,7 +207,9 @@ private:
     const std::optional<Vec6> & applied_gravity,
     const std::optional<Vec6> & raw_friction,
     const std::optional<Vec6> & applied_friction);
-  void send_mit(const MitTarget & command, const Feedback & sample, bool compute_wrench = true);
+  void send_mit(
+    const MitTarget & command, const Feedback & sample,
+    bool compute_wrench = true, const Vec6 & spring_tau = {});
   void apply_gripper(double width_cmd, double effort_cmd, const Feedback & sample, bool explicit_cmd);
 
   ArmBackend & arm_;
