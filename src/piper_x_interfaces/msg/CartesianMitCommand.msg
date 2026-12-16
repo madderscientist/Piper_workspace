@@ -5,3 +5,5 @@ float64[3] position
 float64[4] quat_wxyz
 float64[3] tool_offset
 float64[6] kp
+# Apply kp along measured link6 axes instead of base_link. TCP target pose stays in base_link.
+bool use_tool_frame false

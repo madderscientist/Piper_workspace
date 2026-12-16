@@ -235,11 +235,19 @@ public:
     last_m_eff_ = m_eff;
     last_i_eff_ = i_eff;
 
-    v_ref_ = implicit_step_vel(
-      v_ref_, kp_pos.cwiseProduct(p_target - p_ref_) + f_ext, kp_pos, m_d, d_v, dt);
-    w_ref_ = implicit_step_vel(
-      w_ref_, kp_rot.cwiseProduct(rotation_error_vec(r_target, r_ref_)) + tau_ext,
-      kp_rot, i_d, d_w, dt);
+    // 只在本周期的刚度轴上做隐式求解，跨周期的速度、位姿及滤波状态始终保存在基座系。
+    const auto integrate = [&](const Eigen::Vector3d & velocity, const Eigen::Vector3d & error,
+                               const Eigen::Vector3d & external, const Eigen::Vector3d & kp,
+                               double mass, double damping) -> Eigen::Vector3d {
+      if (!outer_cmd.use_tool_frame) {
+        return implicit_step_vel(velocity, kp.cwiseProduct(error) + external, kp, mass, damping, dt);
+      }
+      const Eigen::Vector3d force =
+        kp.cwiseProduct(r_curr.transpose() * error) + r_curr.transpose() * external;
+      return r_curr * implicit_step_vel(r_curr.transpose() * velocity, force, kp, mass, damping, dt);
+    };
+    v_ref_ = integrate(v_ref_, p_target - p_ref_, f_ext, kp_pos, m_d, d_v);
+    w_ref_ = integrate(w_ref_, rotation_error_vec(r_target, r_ref_), tau_ext, kp_rot, i_d, d_w);
 
     // 4. 各向同性范数限速（保持运动方向不变）
     clamp_vec_norm(v_ref_, cfg.max_vel_mps);

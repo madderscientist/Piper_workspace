@@ -54,23 +54,18 @@ bool validate_adm_param(const AdmParamSpec & spec, double val, std::string & rea
   return true;
 }
 
-void append_json_vec6(std::string & out, const Vec6 & v) {
+template<size_t N>
+void append_json_vec(std::string & out, const std::array<double, N> & v) {
   out.push_back('[');
-  for (size_t i = 0; i < 6; ++i) {
+  for (size_t i = 0; i < N; ++i) {
     if (i > 0) out.append(", ", 2);
     out += json_number(v[i]);
   }
   out.push_back(']');
 }
 
-void append_json_vec3(std::string & out, const Vec3 & v) {
-  out.push_back('[');
-  out += json_number(v[0]);
-  out.append(", ", 2);
-  out += json_number(v[1]);
-  out.append(", ", 2);
-  out += json_number(v[2]);
-  out.push_back(']');
+bool power_feedback_fresh(const Feedback & sample, double timeout = 1.0) {
+  return fresh_ages(&sample.age[3], 1, timeout) && fresh_ages(&sample.age[5], 6, timeout);
 }
 
 }  // namespace
@@ -86,8 +81,8 @@ DriverNode::DriverNode(
   bool create_default_timer)
 : rclcpp::Node("piper_x_driver", options)
 {
-  this->declare_parameter<std::string>("config_file", default_config_path());
-  fleet_ = std::make_unique<FleetConfig>(this->get_parameter("config_file").as_string());
+  fleet_ = std::make_unique<FleetConfig>(
+    this->declare_parameter<std::string>("config_file", default_config_path()));
 
   const std::string ns = this->get_namespace();
   std::string default_arm;
@@ -100,17 +95,13 @@ DriverNode::DriverNode(
   if (default_arm.empty() && ns == "/") {
     default_arm = fleet_->arms.front().id;
   }
-  this->declare_parameter<std::string>("arm_id", default_arm);
-  this->declare_parameter<double>("rate_hz", 200.0);
-  this->declare_parameter<double>("telemetry_hz", 200.0);
-  this->declare_parameter<bool>("wrench_estimation_enabled", false);
-  wrench_estimation_param_ = this->get_parameter("wrench_estimation_enabled").as_bool();
-
-  rate_hz_ = bounded(this->get_parameter("rate_hz").as_double(), "rate_hz", 10.0, 1000.0);
+  const auto arm_id = this->declare_parameter<std::string>("arm_id", default_arm);
+  rate_hz_ = bounded(this->declare_parameter<double>("rate_hz", 200.0), "rate_hz", 10.0, 1000.0);
   telemetry_hz_ = bounded(
-    this->get_parameter("telemetry_hz").as_double(), "telemetry_hz", 10.0, rate_hz_);
+    this->declare_parameter<double>("telemetry_hz", 200.0), "telemetry_hz", 10.0, rate_hz_);
+  wrench_estimation_param_ = this->declare_parameter<bool>("wrench_estimation_enabled", false);
 
-  arm_config_ = fleet_->arm(this->get_parameter("arm_id").as_string());
+  arm_config_ = fleet_->arm(arm_id);
   if (ns != "/" && ns != arm_config_.namespace_str) {
     throw std::invalid_argument("Driver namespace does not match configured arm");
   }
@@ -151,7 +142,8 @@ DriverNode::DriverNode(
   // 阶段 2：200 Hz 合并外环各向同性解耦导纳参数（默认关闭以保持无力传感器向后兼容）
   CartesianAdmittanceConfig adm_cfg;
   adm_cfg.enabled = this->declare_parameter<bool>("admittance_enabled", adm_cfg.enabled);
-  this->declare_parameter<std::string>("admittance_wrench_topic", "wrench_stamped");
+  const auto adm_wrench_topic =
+    this->declare_parameter<std::string>("admittance_wrench_topic", "wrench_stamped");
   for (const auto & spec : kAdmParamSpecs) {
     const double val = this->declare_parameter<double>(spec.name, adm_cfg.*(spec.field));
     std::string reason;
@@ -161,42 +153,10 @@ DriverNode::DriverNode(
     adm_cfg.*(spec.field) = val;
   }
 
-  if (custom_arm) {
-    arm_ = std::move(custom_arm);
-  } else {
-    arm_ = std::make_unique<SocketCanArm>(arm_config_.can_port);
-  }
-
-  std::optional<ArmGravityModel> gm;
-  if (const auto * gptr = fleet_->gravity_model(arm_config_.id)) {
-    gm = *gptr;
-  }
-  std::optional<ArmFrictionModel> fm;
-  if (const auto * fptr = fleet_->friction_model(arm_config_.id)) {
-    fm = *fptr;
-  }
-  control_ = std::make_unique<Controller>(
-    *arm_,
-    &DriverNode::steady_now,
-    fleet_->effectors.at(arm_config_.end_effector),
-    arm_config_.gravity_scale,
-    gm,
-    arm_config_.friction_scale,
-    fm,
-    this->get_parameter("friction_error_epsilon").as_double(),
-    this->get_parameter("friction_velocity_epsilon").as_double(),
-    this->get_parameter("target_velocity_cutoff_hz").as_double(),
-    this->get_parameter("s_a").as_double(),
-    this->get_parameter("adaptive_stiffness_b").as_double(),
-    this->get_parameter("adaptive_stiffness_power").as_double(),
-    this->get_parameter("offset_ramp_s").as_double(),
-    arm_config_.kp,
-    arm_config_.kd);
-  control_->set_admittance_config(adm_cfg);
-
-  param_cb_handle_ = this->add_on_set_parameters_callback(
-    std::bind(&DriverNode::on_parameters_set, this, std::placeholders::_1));
-
+  // 先加载重力模型并准备遥测；CAN 握手期间不订阅运动指令，避免积压旧目标。
+  (void)link_masses_default();
+  auto gm = fleet_->gravity_models.at(arm_id);
+  auto fm = fleet_->friction_models.at(arm_id);
   joints_pub_ = this->create_publisher<sensor_msgs::msg::JointState>("joint_states_feedback", 10);
   status_pub_ = this->create_publisher<piper_x_interfaces::msg::ArmStatus>("arm_status", 10);
   pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("end_pose_stamped", 10);
@@ -211,8 +171,35 @@ DriverNode::DriverNode(
   pose_msg_.header.frame_id = "base_link";
   wrench_msg_.header.frame_id = "gripper";
 
+  if (custom_arm) {
+    arm_ = std::move(custom_arm);
+  } else {
+    arm_ = std::make_unique<SocketCanArm>(arm_config_.can_port);
+  }
+  control_ = std::make_unique<Controller>(
+    *arm_,
+    &DriverNode::steady_now,
+    fleet_->effectors.at(arm_config_.end_effector),
+    arm_config_.gravity_scale,
+    std::move(gm),
+    arm_config_.friction_scale,
+    std::move(fm),
+    this->get_parameter("friction_error_epsilon").as_double(),
+    this->get_parameter("friction_velocity_epsilon").as_double(),
+    this->get_parameter("target_velocity_cutoff_hz").as_double(),
+    this->get_parameter("s_a").as_double(),
+    this->get_parameter("adaptive_stiffness_b").as_double(),
+    this->get_parameter("adaptive_stiffness_power").as_double(),
+    this->get_parameter("offset_ramp_s").as_double(),
+    arm_config_.kp,
+    arm_config_.kd);
+  control_->set_admittance_config(adm_cfg);
+
   last_can_rx_updates_ = arm_->can_rx_updates();
-  wrench_estimation_active_ = wrench_estimation_enabled();
+  wrench_estimation_active_ = wrench_estimation_param_;
+
+  param_cb_handle_ = this->add_on_set_parameters_callback(
+    std::bind(&DriverNode::on_parameters_set, this, std::placeholders::_1));
 
   enable_srv_ = this->create_service<EnableSrv>(
     "enable_srv",
@@ -258,8 +245,6 @@ DriverNode::DriverNode(
   gripper_sub_ = this->create_subscription<piper_x_interfaces::msg::GripperCommand>(
     "command/gripper", realtime_qos,
     std::bind(&DriverNode::on_gripper_cmd, this, std::placeholders::_1));
-  const std::string adm_wrench_topic =
-    this->get_parameter("admittance_wrench_topic").as_string();
   if (!adm_wrench_topic.empty()) {
     external_wrench_sub_ = this->create_subscription<geometry_msgs::msg::WrenchStamped>(
       adm_wrench_topic, rclcpp::SensorDataQoS(),
@@ -272,6 +257,10 @@ DriverNode::DriverNode(
 
   try {
     control_->start_mit();
+    RCLCPP_INFO(
+      this->get_logger(),
+      "%s: sent initial MIT gravity compensation (inner=%g Hz, telemetry=%g Hz)",
+      arm_->is_real_hardware() ? "REAL HARDWARE" : "SIMULATION", rate_hz_, telemetry_hz_);
   } catch (const std::exception & error) {
     set_error(error.what());
   }
@@ -280,10 +269,6 @@ DriverNode::DriverNode(
       std::chrono::duration<double>(1.0 / telemetry_hz_),
       std::bind(&DriverNode::publish_step, this));
   }
-  RCLCPP_INFO(
-    this->get_logger(),
-    "REAL HARDWARE: started in MIT mode with gravity compensation (inner=%g Hz, telemetry=%g Hz)",
-    rate_hz_, telemetry_hz_);
 }
 
 DriverNode::~DriverNode() {
@@ -302,11 +287,9 @@ void DriverNode::shutdown_driver() noexcept {
   if (pending_power_.has_value() && pending_power_->timer) {
     pending_power_->timer->cancel();
   }
-  if (pending_calibration_.has_value() && pending_calibration_->timer) {
+  if (pending_calibration_) {
     pending_calibration_->timer->cancel();
-  }
-  if (calibration_thread_.joinable()) {
-    calibration_thread_.join();
+    pending_calibration_->worker_future.wait();
   }
   try {
     if (control_ && control_->shutdown_to_drag() && rclcpp::ok()) {
@@ -334,17 +317,13 @@ void DriverNode::trigger_teaching_retry() {
   }
 }
 
-bool DriverNode::wrench_estimation_enabled() const {
-  return wrench_estimation_param_;
-}
-
 bool DriverNode::wrench_estimate_available() const {
-  return wrench_estimation_enabled() && wrench_estimate_ready_ &&
+  return wrench_estimation_param_ && wrench_estimate_ready_ &&
          control_->mode == "mit" && control_->mit_ready && control_->hold_reason.empty();
 }
 
 bool DriverNode::sync_wrench_estimation() {
-  const bool enabled = wrench_estimation_enabled();
+  const bool enabled = wrench_estimation_param_;
   if (enabled != wrench_estimation_active_) {
     control_->reset_wrench_estimation();
     wrench_pub_rate_.clear();
@@ -366,79 +345,54 @@ rcl_interfaces::msg::SetParametersResult DriverNode::on_parameters_set(
   std::optional<bool> next_wrench_param;
   for (const auto & param : parameters) {
     const std::string & name = param.get_name();
-    if (name == "wrench_estimation_enabled") {
+    if (name == "wrench_estimation_enabled" || name == "admittance_enabled") {
       if (param.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
         result.successful = false;
-        result.reason = "wrench_estimation_enabled must be bool";
+        result.reason = name + " must be bool";
         return result;
       }
-      next_wrench_param = param.as_bool();
+      if (name == "admittance_enabled") {
+        next_adm.enabled = param.as_bool();
+        adm_changed = true;
+      } else {
+        next_wrench_param = param.as_bool();
+      }
       continue;
     }
-    auto get_num = [&](double & dst) -> bool {
-      if (param.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
-        dst = param.as_double();
-        return true;
-      }
-      if (param.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
-        dst = static_cast<double>(param.as_int());
-        return true;
-      }
+
+    std::optional<double> * field = nullptr;
+    if (name == "friction_error_epsilon") field = &updates.friction_error_epsilon;
+    else if (name == "friction_velocity_epsilon") field = &updates.friction_velocity_epsilon;
+    else if (name == "target_velocity_cutoff_hz") field = &updates.target_velocity_cutoff_hz;
+    else if (name == "s_a" || name == "adaptive_stiffness_scale") field = &updates.s_a;
+    else if (name == "adaptive_stiffness_b") field = &updates.adaptive_stiffness_b;
+    else if (name == "adaptive_stiffness_power") field = &updates.adaptive_stiffness_power;
+    else if (name == "offset_ramp_s") field = &updates.offset_ramp_s;
+
+    const auto spec = std::find_if(kAdmParamSpecs.begin(), kAdmParamSpecs.end(),
+      [&](const auto & entry) { return name == entry.name; });
+    if (!field && spec == kAdmParamSpecs.end()) continue;
+
+    double val;
+    if (param.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+      val = param.as_double();
+    } else if (param.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
+      val = static_cast<double>(param.as_int());
+    } else {
       result.successful = false;
       result.reason = name + " must be a finite number";
-      return false;
-    };
-    double val = 0.0;
-    if (name == "friction_error_epsilon") {
-      if (!get_num(val)) return result;
-      updates.friction_error_epsilon = val;
+      return result;
+    }
+    if (field) {
+      *field = val;
       any = true;
-    } else if (name == "friction_velocity_epsilon") {
-      if (!get_num(val)) return result;
-      updates.friction_velocity_epsilon = val;
-      any = true;
-    } else if (name == "target_velocity_cutoff_hz") {
-      if (!get_num(val)) return result;
-      updates.target_velocity_cutoff_hz = val;
-      any = true;
-    } else if (name == "s_a" || name == "adaptive_stiffness_scale") {
-      if (!get_num(val)) return result;
-      updates.s_a = val;
-      any = true;
-    } else if (name == "adaptive_stiffness_b") {
-      if (!get_num(val)) return result;
-      updates.adaptive_stiffness_b = val;
-      any = true;
-    } else if (name == "adaptive_stiffness_power") {
-      if (!get_num(val)) return result;
-      updates.adaptive_stiffness_power = val;
-      any = true;
-    } else if (name == "offset_ramp_s") {
-      if (!get_num(val)) return result;
-      updates.offset_ramp_s = val;
-      any = true;
-    } else if (name == "admittance_enabled") {
-      if (param.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
+    } else {
+      if (!validate_adm_param(*spec, val, result.reason)) {
         result.successful = false;
-        result.reason = "admittance_enabled must be bool";
         return result;
       }
-      next_adm.enabled = param.as_bool();
+      next_adm.*(spec->field) = val;
       adm_changed = true;
-    } else {
-      for (const auto & spec : kAdmParamSpecs) {
-        if (name != spec.name) {
-          continue;
-        }
-        if (!get_num(val)) return result;
-        if (!validate_adm_param(spec, val, result.reason)) {
-          result.successful = false;
-          return result;
-        }
-        next_adm.*(spec.field) = val;
-        adm_changed = true;
-        break;
-      }
     }
   }
   if (any) {
@@ -480,77 +434,44 @@ void DriverNode::on_teaching(const std_msgs::msg::Bool::SharedPtr msg) {
   teaching_received_ = steady_now();
 }
 
-void DriverNode::on_joints_cmd(const piper_x_interfaces::msg::JointCommand::SharedPtr msg) {
+template<typename Command>
+void DriverNode::run_command(Command command) {
   try {
-    if (calibration_active_) {
+    if (pending_calibration_) {
       throw std::invalid_argument("Effector calibration in progress; commands rejected");
     }
-    control_->joints(msg->position, msg->speed_percent);
+    command();
     last_error_.clear();
   } catch (const std::exception & error) {
     set_error(error.what());
   }
+}
+
+void DriverNode::on_joints_cmd(const piper_x_interfaces::msg::JointCommand::SharedPtr msg) {
+  run_command([&] { control_->joints(msg->position, msg->speed_percent); });
 }
 
 void DriverNode::on_cartesian_cmd(const piper_x_interfaces::msg::CartesianCommand::SharedPtr msg) {
-  try {
-    if (calibration_active_) {
-      throw std::invalid_argument("Effector calibration in progress; commands rejected");
-    }
-    control_->cartesian(msg->pose, msg->speed_percent);
-    last_error_.clear();
-  } catch (const std::exception & error) {
-    set_error(error.what());
-  }
+  run_command([&] { control_->cartesian(msg->pose, msg->speed_percent); });
 }
 
 void DriverNode::on_mit_cmd(const piper_x_interfaces::msg::MitCommand::SharedPtr msg) {
-  try {
-    if (calibration_active_) {
-      throw std::invalid_argument("Effector calibration in progress; commands rejected");
-    }
-    MitTarget t;
-    t.position = msg->position;
-    t.velocity = msg->velocity;
-    t.kp = msg->kp;
-    t.kd = msg->kd;
-    t.torque = msg->torque;
-    control_->mit(t);
-    last_error_.clear();
-  } catch (const std::exception & error) {
-    set_error(error.what());
-  }
+  run_command([&] {
+    control_->mit({msg->position, msg->velocity, msg->kp, msg->kd, msg->torque});
+  });
 }
 
 void DriverNode::on_cartesian_mit_cmd(
   const piper_x_interfaces::msg::CartesianMitCommand::SharedPtr msg)
 {
-  try {
-    if (calibration_active_) {
-      throw std::invalid_argument("Effector calibration in progress; commands rejected");
-    }
-    CartesianMitTarget t;
-    t.position = msg->position;
-    t.quat_wxyz = msg->quat_wxyz;
-    t.tool_offset = msg->tool_offset;
-    t.kp = msg->kp;
-    control_->cartesian_mit(t);
-    last_error_.clear();
-  } catch (const std::exception & error) {
-    set_error(error.what());
-  }
+  run_command([&] {
+    control_->cartesian_mit({
+      msg->position, msg->quat_wxyz, msg->tool_offset, msg->kp, msg->use_tool_frame});
+  });
 }
 
 void DriverNode::on_gripper_cmd(const piper_x_interfaces::msg::GripperCommand::SharedPtr msg) {
-  try {
-    if (calibration_active_) {
-      throw std::invalid_argument("Effector calibration in progress; commands rejected");
-    }
-    control_->gripper(msg->width, msg->effort);
-    last_error_.clear();
-  } catch (const std::exception & error) {
-    set_error(error.what());
-  }
+  run_command([&] { control_->gripper(msg->width, msg->effort); });
 }
 
 void DriverNode::on_external_wrench(const geometry_msgs::msg::WrenchStamped::SharedPtr msg) {
@@ -563,22 +484,9 @@ void DriverNode::on_external_wrench(const geometry_msgs::msg::WrenchStamped::Sha
 }
 
 Feedback DriverNode::calibration_feedback(std::optional<Feedback> sample) {
-  if (power_request_.has_value() || teaching_active_) {
-    throw std::invalid_argument(
-      "Stop teaching and wait for power requests to finish before calibration");
-  }
-  if (control_->mode != "standby" ||
-      (control_->mit_received.has_value() &&
-       control_->clock() - *control_->mit_received <= 0.2))
-  {
-    throw std::invalid_argument("Stop MIT/other controllers and select standby before calibration");
-  }
   Feedback s = control_->healthy(false, std::move(sample));
-  for (bool en : s.enabled) {
-    if (en) {
-      throw std::invalid_argument(
-        "Fresh feedback must confirm all six joints and effector disabled");
-    }
+  if (!s.power_matches(false)) {
+    throw std::invalid_argument("Fresh feedback must confirm all six joints and effector disabled");
   }
   const auto & st = *s.status;
   const bool teach_ok = (st.teach_status == 0 || st.teach_status == 2 || st.teach_status == 6);
@@ -592,11 +500,8 @@ Feedback DriverNode::calibration_feedback(std::optional<Feedback> sample) {
   return s;
 }
 
-std::optional<std::string> DriverNode::calibration_block_reason(std::optional<Feedback> sample) {
-  if (calibration_active_) {
-    return "Effector calibration in progress; do not repeat the request";
-  }
-  if (power_request_.has_value() || teaching_active_) {
+std::optional<std::string> DriverNode::calibration_control_block_reason() const {
+  if (pending_power_ || teaching_active_) {
     return "Stop teaching and wait for power requests to finish before calibration";
   }
   if (control_->mode != "standby" ||
@@ -605,6 +510,14 @@ std::optional<std::string> DriverNode::calibration_block_reason(std::optional<Fe
   {
     return "Stop MIT/other controllers and select standby before calibration";
   }
+  return std::nullopt;
+}
+
+std::optional<std::string> DriverNode::calibration_block_reason(std::optional<Feedback> sample) {
+  if (pending_calibration_) {
+    return "Effector calibration in progress; do not repeat the request";
+  }
+  if (auto reason = calibration_control_block_reason()) return reason;
   try {
     calibration_feedback(std::move(sample));
   } catch (const std::exception & error) {
@@ -659,40 +572,40 @@ void DriverNode::publish_control_state(const Feedback * sample) {
     out += ", \"wrench_fresh\": "; out += (wrench_fresh ? "true" : "false");
     out += ", \"ref_position\": ";
     if (adm.initialized()) {
-      append_json_vec3(out, Vec3{{rp.x(), rp.y(), rp.z()}});
+      append_json_vec(out, Vec3{{rp.x(), rp.y(), rp.z()}});
     } else {
       out += "null";
     }
-    out += ", \"ext_force\": "; append_json_vec3(out, Vec3{{ef.x(), ef.y(), ef.z()}});
-    out += ", \"ext_torque\": "; append_json_vec3(out, Vec3{{et.x(), et.y(), et.z()}});
+    out += ", \"ext_force\": "; append_json_vec(out, Vec3{{ef.x(), ef.y(), ef.z()}});
+    out += ", \"ext_torque\": "; append_json_vec(out, Vec3{{et.x(), et.y(), et.z()}});
     out += ", \"wrench_frame\": \""; out += (ext.valid ? wrench_frame_name(ext.frame) : ""); out += "\"";
     out += ", \"raw_wrench\": ";
     if (wrench_fresh) {
-      append_json_vec6(out, ext.wrench);
+      append_json_vec(out, ext.wrench);
     } else {
       out += "null";
     }
     out += "}, ";
   }
   out += "\"mit_target\": ";
-  if (mit_target_live) append_json_vec6(out, control_->mit_target->position); else out += "null";
-  out += ", \"joint_lower\": "; append_json_vec6(out, SLIDER_LOWER);
-  out += ", \"joint_upper\": "; append_json_vec6(out, SLIDER_UPPER);
-  out += ", \"gravity_torque\": "; append_json_vec6(out, control_->gravity);
-  out += ", \"friction_torque\": "; append_json_vec6(out, control_->friction);
+  if (mit_target_live) append_json_vec(out, control_->mit_target->position); else out += "null";
+  out += ", \"joint_lower\": "; append_json_vec(out, SLIDER_LOWER);
+  out += ", \"joint_upper\": "; append_json_vec(out, SLIDER_UPPER);
+  out += ", \"gravity_torque\": "; append_json_vec(out, control_->gravity);
+  out += ", \"friction_torque\": "; append_json_vec(out, control_->friction);
   out += ", \"gripper_friction\": "; out += json_number(control_->gripper_friction);
   out += ", \"gripper_velocity\": "; out += json_number(sample ? sample->gripper_velocity : 0.0);
   out += ", \"gripper_force\": "; out += json_number(sample ? sample->gripper_force : 0.0);
-  out += ", \"output_torque\": "; append_json_vec6(out, control_->output_torque);
-  out += ", \"applied_kp\": "; append_json_vec6(out, control_->applied_kp);
-  out += ", \"applied_kd\": "; append_json_vec6(out, control_->applied_kd);
-  out += ", \"wrench_estimation_enabled\": "; out += (wrench_estimation_enabled() ? "true" : "false");
+  out += ", \"output_torque\": "; append_json_vec(out, control_->output_torque);
+  out += ", \"applied_kp\": "; append_json_vec(out, control_->applied_kp);
+  out += ", \"applied_kd\": "; append_json_vec(out, control_->applied_kd);
+  out += ", \"wrench_estimation_enabled\": "; out += (wrench_estimation_param_ ? "true" : "false");
   out += ", \"wrench_estimate_available\": "; out += (w_avail ? "true" : "false");
-  out += ", \"inertia_torque\": "; if (w_avail) append_json_vec6(out, control_->inertia_torque); else out += "null";
-  out += ", \"external_torque\": "; if (w_avail) append_json_vec6(out, control_->external_torque); else out += "null";
-  out += ", \"end_wrench\": "; if (w_avail) append_json_vec6(out, control_->end_wrench); else out += "null";
-  out += ", \"end_force\": "; if (w_avail) append_json_vec3(out, control_->end_force()); else out += "null";
-  out += ", \"end_torque\": "; if (w_avail) append_json_vec3(out, control_->end_torque()); else out += "null";
+  out += ", \"inertia_torque\": "; if (w_avail) append_json_vec(out, control_->inertia_torque); else out += "null";
+  out += ", \"external_torque\": "; if (w_avail) append_json_vec(out, control_->external_torque); else out += "null";
+  out += ", \"end_wrench\": "; if (w_avail) append_json_vec(out, control_->end_wrench); else out += "null";
+  out += ", \"end_force\": "; if (w_avail) append_json_vec(out, control_->end_force()); else out += "null";
+  out += ", \"end_torque\": "; if (w_avail) append_json_vec(out, control_->end_torque()); else out += "null";
   const std::string sa_str = json_number(control_->adaptive_stiffness_scale_applied);
   out += ", \"gravity_scale_applied\": "; out += json_number(control_->gravity_scale_applied);
   out += ", \"friction_scale_applied\": "; out += json_number(control_->friction_scale_applied);
@@ -700,7 +613,7 @@ void DriverNode::publish_control_state(const Feedback * sample) {
   out += ", \"adaptive_stiffness_scale_applied\": "; out += sa_str;
   out += ", \"holding\": "; out += (!control_->hold_reason.empty() ? "true" : "false");
   out += ", \"hold_reason\": \""; out += json_escape(control_->hold_reason);
-  out += "\", \"calibration_active\": "; out += (calibration_active_ ? "true" : "false");
+  out += "\", \"calibration_active\": "; out += (pending_calibration_ ? "true" : "false");
   out += ", \"calibration_blocked_reason\": ";
   if (block_reason.has_value()) { out.push_back('"'); out += json_escape(*block_reason); out.push_back('"'); } else { out += "null"; }
   out += ", \"last_error\": \""; out += json_escape(last_error_);
@@ -727,7 +640,7 @@ void DriverNode::handle_enable(
   const std::shared_ptr<EnableSrv::Request> request)
 {
   EnableSrv::Response immediate;
-  if (request->enable_request && calibration_active_) {
+  if (request->enable_request && pending_calibration_) {
     immediate.enable_response = false;
     immediate.message = "Effector calibration in progress; enabling rejected";
     enable_srv_->send_response(*request_header, immediate);
@@ -739,47 +652,33 @@ void DriverNode::handle_enable(
     if (pending_power_->timer) {
       pending_power_->timer->cancel();
     }
-    if (pending_power_->enabled) {
-      EnableSrv::Response sup;
-      sup.enable_response = false;
-      sup.message = "Power request superseded by a later request";
-      set_error(sup.message);
-      enable_srv_->send_response(*pending_power_->header, sup);
-    } else {
-      EnableSrv::Response sup;
-      sup.enable_response = false;
-      sup.message = "Power request superseded";
-      enable_srv_->send_response(*pending_power_->header, sup);
-    }
-    pending_power_.reset();
+    EnableSrv::Response sup;
+    sup.enable_response = false;
+    sup.message = pending_power_->enabled ?
+      "Power request superseded by a later request" : "Power request superseded";
+    if (pending_power_->enabled) set_error(sup.message);
+    enable_srv_->send_response(*pending_power_->header, sup);
   }
 
-  const double started = steady_now();
   ++power_serial_;
-  const uint64_t serial = power_serial_;
-  power_request_ = request->enable_request;
+  auto & pp = pending_power_.emplace();
+  pp.header = request_header;
+  pp.enabled = request->enable_request;
+  pp.started = steady_now();
   try {
-    control_->power(request->enable_request);
+    control_->power(pp.enabled);
   } catch (const std::exception & error) {
     set_error(error.what());
     immediate.enable_response = false;
     immediate.message = error.what();
-    if (power_serial_ == serial) {
-      power_request_.reset();
-    }
+    pending_power_.reset();
     enable_srv_->send_response(*request_header, immediate);
     return;
   }
 
-  PendingPower pp;
-  pp.header = request_header;
-  pp.enabled = request->enable_request;
-  pp.started = started;
-  pp.serial = serial;
   pp.timer = this->create_wall_timer(
     std::chrono::milliseconds(20),
     std::bind(&DriverNode::check_power, this));
-  pending_power_ = std::move(pp);
   check_power();
 }
 
@@ -793,9 +692,6 @@ void DriverNode::check_power() {
     if (pp.timer) {
       pp.timer->cancel();
     }
-    if (power_serial_ == pp.serial) {
-      power_request_.reset();
-    }
     if (ok) {
       last_error_.clear();
     } else {
@@ -807,47 +703,24 @@ void DriverNode::check_power() {
     enable_srv_->send_response(*pp.header, resp);
   };
 
-  const auto & pp = *pending_power_;
-  if (pp.enabled && pp.serial != power_serial_) {
-    finish(false, "Power request superseded by a later request");
-    return;
-  }
+  const double started = pending_power_->started;
+  const bool enabled = pending_power_->enabled;
+  Feedback sample;
   try {
-    const Feedback sample = arm_->snapshot();
-    const double elapsed = steady_now() - pp.started;
-    const double power_ages[7] = {
-      sample.age[3], sample.age[5], sample.age[6], sample.age[7],
-      sample.age[8], sample.age[9], sample.age[10]
-    };
-    bool fresh_after_req = fresh_ages(power_ages, 7, 1.0);
-    if (fresh_after_req) {
-      for (double a : power_ages) {
-        if (a < 0.0 || a > elapsed) {
-          fresh_after_req = false;
-          break;
-        }
-      }
-    }
-    bool state_matched = false;
-    if (pp.enabled) {
-      state_matched = sample.enabled[0] && sample.enabled[1] && sample.enabled[2] &&
-                      sample.enabled[3] && sample.enabled[4] && sample.enabled[5];
-    } else {
-      state_matched = !(sample.enabled[0] || sample.enabled[1] || sample.enabled[2] ||
-                        sample.enabled[3] || sample.enabled[4] || sample.enabled[5] ||
-                        sample.enabled[6]);
-    }
-    if (!pp.enabled && control_->mode == "drag") {
-      finish(true, "Fresh feedback confirms all seven enable flags");
-    } else if (fresh_after_req && state_matched) {
-      finish(true, "Fresh feedback confirms all seven enable flags");
-    } else if (elapsed > 3.0) {
-      finish(false, "Power request not confirmed within 3 s");
-    }
+    sample = arm_->snapshot();
   } catch (const std::exception & error) {
-    if (steady_now() - pp.started > 3.0) {
+    if (steady_now() - started > 3.0) {
       finish(false, error.what());
     }
+    return;
+  }
+  const double elapsed = steady_now() - started;
+  const bool confirmed = power_feedback_fresh(sample, std::min(1.0, elapsed)) &&
+                         sample.power_matches(enabled);
+  if (confirmed || (!enabled && control_->mode == "drag")) {
+    finish(true, "Fresh feedback confirms all seven enable flags");
+  } else if (elapsed > 3.0) {
+    finish(false, "Power request not confirmed within 3 s");
   }
 }
 
@@ -872,28 +745,12 @@ void DriverNode::handle_calibrate_effector(
     return;
   }
 
-  if (calibration_thread_.joinable()) {
-    calibration_thread_.join();
-  }
-  calibration_active_ = true;
-  const uint64_t serial = power_serial_;
   RCLCPP_INFO(this->get_logger(), "Operator requested effector zero calibration; all axes disabled");
-
-  auto promise = std::make_shared<std::promise<void>>();
-  std::shared_future<void> fut = promise->get_future().share();
-  calibration_thread_ = std::thread([this, promise]() {
-    try {
-      arm_->calibrate_effector();
-      promise->set_value();
-    } catch (...) {
-      promise->set_exception(std::current_exception());
-    }
-  });
 
   PendingCalibration pc;
   pc.header = request_header;
-  pc.serial = serial;
-  pc.worker_future = fut;
+  pc.serial = power_serial_;
+  pc.worker_future = std::async(std::launch::async, [this] { arm_->calibrate_effector(); });
   pc.timer = this->create_wall_timer(
     std::chrono::milliseconds(20),
     std::bind(&DriverNode::check_calibration, this));
@@ -915,10 +772,6 @@ void DriverNode::check_calibration() {
     if (done.timer) {
       done.timer->cancel();
     }
-    if (calibration_thread_.joinable()) {
-      calibration_thread_.join();
-    }
-    calibration_active_ = false;
     CalibrateEffectorSrv::Response resp;
     resp.success = ok;
     if (ok) {
@@ -941,17 +794,13 @@ void DriverNode::check_calibration() {
     if (pc.serial != power_serial_) {
       throw std::invalid_argument("Calibration superseded by a power request; inspect actual feedback");
     }
+    if (auto reason = calibration_control_block_reason()) {
+      throw std::invalid_argument(*reason);
+    }
     const Feedback sample = calibration_feedback();
     const double elapsed = steady_now() - *pc.confirm_after;
-    bool all_fresh_since = true;
-    for (double a : sample.age) {
-      if (!(0.0 <= a && a <= elapsed)) {
-        all_fresh_since = false;
-        break;
-      }
-    }
     const double width = (*sample.position)[6];
-    if (all_fresh_since && 0.0 <= width && width <= 0.0001) {
+    if (fresh(sample.age, elapsed) && 0.0 <= width && width <= 0.0001) {
       char buf[256];
       std::snprintf(
         buf, sizeof(buf),
@@ -975,7 +824,7 @@ void DriverNode::handle_set_mode(
   std::shared_ptr<SetModeSrv::Response> response)
 {
   try {
-    if (calibration_active_) {
+    if (pending_calibration_) {
       throw std::invalid_argument("Wait for effector calibration to finish before changing modes");
     }
     if (request->mode == "mit" && control_->mode == "mit" && control_->mit_ready) {
@@ -1003,20 +852,13 @@ void DriverNode::handle_configure(
   std::shared_ptr<ConfigureArmSrv::Response> response)
 {
   try {
-    if (calibration_active_) {
+    if (pending_calibration_) {
       throw std::invalid_argument("Wait for effector calibration to finish before configuring");
     }
     if (request->end_effector != arm_config_.end_effector) {
       const Feedback sample = arm_->snapshot();
-      const double p_ages[7] = {
-        sample.age[3], sample.age[5], sample.age[6], sample.age[7],
-        sample.age[8], sample.age[9], sample.age[10]
-      };
-      bool any_en = false;
-      for (bool en : sample.enabled) {
-        if (en) any_en = true;
-      }
-      if (teaching_active_ || control_->mode == "mit" || any_en || !fresh_ages(p_ages, 7, 1.0)) {
+      if (teaching_active_ || control_->mode == "mit" ||
+          !sample.power_matches(false) || !power_feedback_fresh(sample)) {
         throw std::invalid_argument(
           "Stop MIT/teaching and confirm all seven axes disabled before changing the end effector");
       }
@@ -1169,9 +1011,9 @@ void DriverNode::publish_step() {
     control_->mit_ready,
     !control_->hold_reason.empty(),
     error_key(last_error_),
-    wrench_estimation_enabled(),
+    wrench_estimation_param_,
     wrench_estimate_available(),
-    calibration_active_,
+    pending_calibration_.has_value(),
     sample.enabled
   };
   const bool publish_slow =

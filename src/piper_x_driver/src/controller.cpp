@@ -94,30 +94,18 @@ Controller::Controller(
   arm_(arm),
   clock_(std::move(clock_fn))
 {
-  gravity_scale = bounded(g_scale, "gravity_scale", 0.0, 1.0);
-  gravity_scale_applied = gravity_scale;
-  friction_scale = bounded(f_scale, "friction_scale", 0.0, 1.0);
-  friction_scale_applied = friction_scale;
-  friction_error_epsilon = bounded(f_err_eps, "friction_error_epsilon", 0.0, 10.0);
-  friction_velocity_epsilon = bounded(f_vel_eps, "friction_velocity_epsilon", 0.0, 100.0);
-  target_velocity_cutoff_hz = bounded(
-    target_vel_cutoff_hz, "target_velocity_cutoff_hz", 0.0, 1000.0);
-  if (target_velocity_cutoff_hz <= 0.0) {
-    throw std::invalid_argument("target_velocity_cutoff_hz must be finite and positive");
-  }
-  adaptive_stiffness_scale_val = bounded(s_a, "s_a", 0.0, 20.0);
-  offset_ramp_s = bounded(ramp_s, "offset_ramp_s", 0.0, 30.0);
-  adaptive_stiffness_scale_applied =
-    (offset_ramp_s > 0.0) ? 0.0 : adaptive_stiffness_scale_val;
-  adaptive_stiffness_b = bounded(adapt_b, "adaptive_stiffness_b", 0.0, 10.0);
-  if (adaptive_stiffness_b <= 0.0) {
-    throw std::invalid_argument("adaptive_stiffness_b must be finite and positive");
-  }
-  adaptive_stiffness_power = bounded(adapt_power, "adaptive_stiffness_power", 0.0, 20.0);
-  if (adaptive_stiffness_power <= 0.0) {
-    throw std::invalid_argument("adaptive_stiffness_power must be finite and positive");
-  }
-  gravity_updated = clock_();
+  ControllerReconfigureArgs args;
+  args.gravity_scale = g_scale;
+  args.friction_scale = f_scale;
+  args.friction_error_epsilon = f_err_eps;
+  args.friction_velocity_epsilon = f_vel_eps;
+  args.target_velocity_cutoff_hz = target_vel_cutoff_hz;
+  args.s_a = s_a;
+  args.offset_ramp_s = ramp_s;
+  args.adaptive_stiffness_b = adapt_b;
+  args.adaptive_stiffness_power = adapt_power;
+  reconfigure(args);
+  reset_compensation_scales();
   kp = kp_in;
   kd = resolve_kd(kp, kd_in);
   applied_kp = kp;
@@ -146,12 +134,8 @@ Feedback Controller::healthy(bool require_enabled, std::optional<Feedback> sampl
       "Firmware fault: arm_status=" + std::to_string(st) +
       ", err_code=" + std::to_string(s.status->err_code));
   }
-  if (require_enabled) {
-    for (int i = 0; i < 6; ++i) {
-      if (!s.enabled[i]) {
-        throw std::invalid_argument("All six joints must be enabled");
-      }
-    }
+  if (require_enabled && !s.power_matches(true)) {
+    throw std::invalid_argument("All six joints must be enabled");
   }
   return s;
 }
@@ -169,15 +153,15 @@ void Controller::power(bool enabled) {
 
 void Controller::reset_dynamics_state(bool clear_compensation) {
   reset_wrench_estimation();
-  target_velocity = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-  target_hold_time_ = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  target_velocity = {};
+  target_hold_time_ = {};
   previous_target_.reset();
-  damping_dq_ = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  damping_dq_ = {};
   damping_dq_time_ = 0.0;
   if (clear_compensation) {
-    gravity = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-    friction = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-    output_torque = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+    gravity = {};
+    friction = {};
+    output_torque = {};
     last_mit_command_.reset();
     gripper_friction = 0.0;
     gripper_assist_active_ = false;
@@ -186,11 +170,8 @@ void Controller::reset_dynamics_state(bool clear_compensation) {
 
 void Controller::clear_power_state() {
   mode = "standby";
-  mit_target.reset();
-  cartesian_mit_target.reset();
-  mit_received.reset();
+  release_mit();
   gripper_received_.reset();
-  admittance_.reset();
   reset_dynamics_state(true);
   hold_reason.clear();
   comp_rate.clear();
@@ -223,42 +204,20 @@ void Controller::reconfigure(const ControllerReconfigureArgs & args) {
     effector = args.effector;
     cached_auto_kd_kp_.reset();
   }
-  if (args.gravity_scale.has_value()) {
-    gravity_scale = *args.gravity_scale;
-    if (gravity_scale == 0.0) {
-      gravity_scale_applied = 0.0;
-    }
-  }
-  if (args.friction_scale.has_value()) {
-    friction_scale = *args.friction_scale;
-    if (friction_scale == 0.0) {
-      friction_scale_applied = 0.0;
-    }
-  }
-  if (args.friction_error_epsilon.has_value()) {
-    friction_error_epsilon = *args.friction_error_epsilon;
-  }
-  if (args.friction_velocity_epsilon.has_value()) {
-    friction_velocity_epsilon = *args.friction_velocity_epsilon;
-  }
-  if (args.target_velocity_cutoff_hz.has_value()) {
-    target_velocity_cutoff_hz = *args.target_velocity_cutoff_hz;
-  }
-  if (args.s_a.has_value()) {
-    adaptive_stiffness_scale_val = *args.s_a;
-    if (adaptive_stiffness_scale_val == 0.0) {
-      adaptive_stiffness_scale_applied = 0.0;
-    }
-  }
-  if (args.adaptive_stiffness_b.has_value()) {
-    adaptive_stiffness_b = *args.adaptive_stiffness_b;
-  }
-  if (args.adaptive_stiffness_power.has_value()) {
-    adaptive_stiffness_power = *args.adaptive_stiffness_power;
-  }
-  if (args.offset_ramp_s.has_value()) {
-    offset_ramp_s = *args.offset_ramp_s;
-  }
+  const auto set_scale = [](std::optional<double> value, double & target, double & applied) {
+    if (!value) return;
+    target = *value;
+    if (target == 0.0) applied = 0.0;
+  };
+  set_scale(args.gravity_scale, gravity_scale, gravity_scale_applied);
+  set_scale(args.friction_scale, friction_scale, friction_scale_applied);
+  set_scale(args.s_a, adaptive_stiffness_scale_val, adaptive_stiffness_scale_applied);
+  friction_error_epsilon = args.friction_error_epsilon.value_or(friction_error_epsilon);
+  friction_velocity_epsilon = args.friction_velocity_epsilon.value_or(friction_velocity_epsilon);
+  target_velocity_cutoff_hz = args.target_velocity_cutoff_hz.value_or(target_velocity_cutoff_hz);
+  adaptive_stiffness_b = args.adaptive_stiffness_b.value_or(adaptive_stiffness_b);
+  adaptive_stiffness_power = args.adaptive_stiffness_power.value_or(adaptive_stiffness_power);
+  offset_ramp_s = args.offset_ramp_s.value_or(offset_ramp_s);
   if (args.update_models) {
     gravity_model = args.gravity_model;
     friction_model = args.friction_model;
@@ -276,15 +235,14 @@ bool Controller::shutdown_to_drag() {
 }
 
 MitTarget Controller::gravity_command(const Feedback & sample) const {
-  Vec6 q{};
-  for (int i = 0; i < 6; ++i) {
-    q[i] = (*sample.position)[i];
-  }
-  MitTarget t;
-  t.position = q;
-  t.kp = kp;
-  t.kd = kd;
-  return t;
+  return MitTarget{sample.joint_positions(), {}, kp, kd};
+}
+
+void Controller::reset_compensation_scales() {
+  gravity_scale_applied = gravity_scale;
+  friction_scale_applied = friction_scale;
+  adaptive_stiffness_scale_applied = offset_ramp_s > 0.0 ? 0.0 : adaptive_stiffness_scale_val;
+  gravity_updated = clock_();
 }
 
 void Controller::start_mit() {
@@ -294,15 +252,11 @@ void Controller::start_mit() {
     arm_.mode("hold");
   }
   const MitTarget command = gravity_command(sample);
-  gravity_scale_applied = gravity_scale;
-  friction_scale_applied = friction_scale;
-  adaptive_stiffness_scale_applied =
-    (offset_ramp_s > 0.0) ? 0.0 : adaptive_stiffness_scale_val;
-  gravity_updated = clock_();
+  reset_compensation_scales();
   prev_velocity_.reset();
   vel_updated_.reset();
-  target_velocity = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-  target_hold_time_ = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  target_velocity = {};
+  target_hold_time_ = {};
   previous_target_.reset();
   mit_started = clock_();
   mit_ready = (sample.status->ctrl_mode == 1 && sample.status->mode_feedback == 6);
@@ -325,31 +279,24 @@ void Controller::set_mode(const std::string & next_mode, bool preload_mit) {
       if (sample.status->teach_status == 1) {
         arm_.mode("hold");
       }
-      const double now = clock_();
-      const bool has_fresh =
-        (mit_target.has_value() || cartesian_mit_target.has_value()) &&
-        mit_received.has_value() && (now - *mit_received <= 0.2);
-      if (preload_mit && !has_fresh) {
+      const auto has_fresh_target = [this] {
+        return (mit_target || cartesian_mit_target) && mit_received && clock_() - *mit_received <= 0.2;
+      };
+      if (preload_mit && !has_fresh_target()) {
         mit(gravity_command(sample));
       }
-      if (!(mit_target.has_value() || cartesian_mit_target.has_value()) ||
-          !mit_received.has_value() || clock_() - *mit_received > 0.2)
-      {
+      if (!has_fresh_target()) {
         throw std::invalid_argument("Publish a fresh six-joint MIT target before entering MIT");
       }
       mit_started = clock_();
       mit_ready = false;
-      gravity_scale_applied = gravity_scale;
-      friction_scale_applied = friction_scale;
-      adaptive_stiffness_scale_applied =
-        (offset_ramp_s > 0.0) ? 0.0 : adaptive_stiffness_scale_val;
-      gravity_updated = clock_();
+      reset_compensation_scales();
       reset_dynamics_state(false);
-      Vec6 spring_tau{};
+      CartesianStiction stiction{};
       const MitTarget first_cmd = cartesian_mit_target.has_value()
-        ? compute_cartesian_mit(*cartesian_mit_target, sample, spring_tau)
+        ? compute_cartesian_mit(*cartesian_mit_target, sample, stiction)
         : *mit_target;
-      send_mit(first_cmd, sample, true, spring_tau);
+      send_mit(first_cmd, sample, true, stiction);
     }
   }
   arm_.mode(next_mode);
@@ -383,16 +330,12 @@ Feedback Controller::require_mode(const std::string & m1, const std::string & m2
 void Controller::joints(const Vec6 & position, uint8_t speed_percent) {
   check_finite_6(position, "position");
   if (mode == "mit") {
-    MitTarget cmd;
-    cmd.position = position;
+    MitTarget cmd{position, {}, kp, kd};
     if (mit_target.has_value()) {
       cmd.velocity = mit_target->velocity;
       cmd.kp = mit_target->kp;
       cmd.kd = mit_target->kd;
       cmd.torque = mit_target->torque;
-    } else {
-      cmd.kp = kp;
-      cmd.kd = kd;
     }
     mit(cmd);
     return;
@@ -420,14 +363,7 @@ void Controller::cartesian(const Vec6 & pose, uint8_t speed_percent) {
 }
 
 Vec6 Controller::resolve_kd(const Vec6 & kp_in, const Vec6 & kd_in) const {
-  bool all_nonneg = true;
-  for (double v : kd_in) {
-    if (v < 0.0) {
-      all_nonneg = false;
-      break;
-    }
-  }
-  if (all_nonneg) {
+  if (std::none_of(kd_in.begin(), kd_in.end(), [](double v) { return v < 0.0; })) {
     return kd_in;
   }
   if (!cached_auto_kd_kp_.has_value() || *cached_auto_kd_kp_ != kp_in) {
@@ -443,19 +379,6 @@ Vec6 Controller::resolve_kd(const Vec6 & kp_in, const Vec6 & kd_in) const {
   return out;
 }
 
-std::pair<Vec6, Vec6> Controller::resolve_command_gains(const MitTarget & cmd) const {
-  Vec6 kp_vec{};
-  bool all_kp_neg = true;
-  bool all_kd_neg = true;
-  for (int i = 0; i < 6; ++i) {
-    if (cmd.kp[i] >= 0.0) all_kp_neg = false;
-    if (cmd.kd[i] >= 0.0) all_kd_neg = false;
-    kp_vec[i] = (cmd.kp[i] < 0.0) ? kp[i] : cmd.kp[i];
-  }
-  const Vec6 kd_vec = (all_kp_neg && all_kd_neg) ? kd : resolve_kd(kp_vec, cmd.kd);
-  return {kp_vec, kd_vec};
-}
-
 void Controller::mit(const MitTarget & raw_cmd) {
   check_finite_6(raw_cmd.position, "position");
   check_finite_6(raw_cmd.velocity, "velocity");
@@ -464,18 +387,12 @@ void Controller::mit(const MitTarget & raw_cmd) {
   check_finite_6(raw_cmd.torque, "torque");
 
   MitTarget command = raw_cmd;
-  bool has_neg_gain = false;
+  bool default_gains = true;
   for (int i = 0; i < 6; ++i) {
-    if (command.kp[i] < 0.0 || command.kd[i] < 0.0) {
-      has_neg_gain = true;
-      break;
-    }
+    if (command.kp[i] >= 0.0 || command.kd[i] >= 0.0) default_gains = false;
+    if (command.kp[i] < 0.0) command.kp[i] = kp[i];
   }
-  if (has_neg_gain) {
-    const auto [kp_res, kd_res] = resolve_command_gains(command);
-    command.kp = kp_res;
-    command.kd = kd_res;
-  }
+  command.kd = default_gains ? kd : resolve_kd(command.kp, command.kd);
   for (int i = 0; i < 6; ++i) {
     command.position[i] = std::clamp(command.position[i], -12.5, 12.5);
     command.velocity[i] = std::clamp(command.velocity[i], -45.0, 45.0);
@@ -558,13 +475,12 @@ void Controller::set_admittance_config(const CartesianAdmittanceConfig & cfg) no
 
 MitTarget Controller::compute_cartesian_mit(
   const CartesianMitTarget & cart, const Feedback & sample,
-  Vec6 & spring_tau)
+  CartesianStiction & stiction)
 {
-  spring_tau = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-  Vec6 q_meas{};
+  stiction = {};
+  const Vec6 q_meas = sample.joint_positions();
   Vec6 q_eff{};
   for (int i = 0; i < 6; ++i) {
-    q_meas[i] = (*sample.position)[i];
     q_eff[i] = q_meas[i] +
       (gravity_model.has_value() ? gravity_model->joint(i + 1).angle_offset : 0.0);
   }
@@ -589,6 +505,10 @@ MitTarget Controller::compute_cartesian_mit(
     const Eigen::Map<const Eigen::Vector3d> o_i(fk.origins[i].data());
     j_mat.block<3, 1>(0, i) = z_i.cross(p_curr - o_i);
     j_mat.block<3, 1>(3, i) = z_i;
+  }
+  if (cart.use_tool_frame) {
+    j_mat.topRows<3>() = (r_curr.transpose() * j_mat.topRows<3>()).eval();
+    j_mat.bottomRows<3>() = (r_curr.transpose() * j_mat.bottomRows<3>()).eval();
   }
 
   // 阶段 1：高通 20 kHz 电机 ESC 零延迟稳定阻尼（抑制 >22 rad/s 腕部高频与 10 ms CAN 延迟负阻尼）
@@ -666,7 +586,19 @@ MitTarget Controller::compute_cartesian_mit(
     damping_dq_[i] += a_d * (dq[i] - damping_dq_[i]);
   }
   damping_dq_time_ = now_s;
-  const Eigen::Vector3d e_r = rotation_error_vec(r_des, r_curr);
+  Eigen::Vector3d e_p = p_des - p_curr;
+  Eigen::Vector3d e_r = rotation_error_vec(r_des, r_curr);
+  if (cart.use_tool_frame) {
+    // 与 TCP 雅可比使用同一组实测轴，目标姿态不决定刚度方向。
+    e_p = r_curr.transpose() * e_p;
+    e_r = r_curr.transpose() * e_r;
+    if (admittance_config.enabled) {
+      for (int i : {0, 3}) {
+        twist_ff.segment<3>(i) = (r_curr.transpose() * twist_ff.segment<3>(i)).eval();
+        acc_ff.segment<3>(i) = (r_curr.transpose() * acc_ff.segment<3>(i)).eval();
+      }
+    }
+  }
 
   // 仅将高频模态（w_hf = omega^2 / (omega^2 + omega_c^2)）交给 20 kHz 硬件 ESC 阻尼
   const Eigen::Matrix<double, 6, 6> k_q = j_mat.transpose() * kp_vec.asDiagonal() * j_mat;
@@ -721,10 +653,10 @@ MitTarget Controller::compute_cartesian_mit(
   const Eigen::Matrix<double, 6, 1> v_ee = j_mat * dq_vec;
 
   Eigen::Matrix<double, 6, 1> wrench_net;
-  wrench_net.head<3>() = kp_vec.head<3>().cwiseProduct(p_des - p_curr);
+  wrench_net.head<3>() = kp_vec.head<3>().cwiseProduct(e_p);
   wrench_net.tail<3>() = kp_vec.tail<3>().cwiseProduct(e_r);
 
-  Eigen::Map<Eigen::Matrix<double, 6, 1>>(spring_tau.data()) =
+  Eigen::Map<Eigen::Matrix<double, 6, 1>>(stiction.spring_tau.data()) =
     j_mat.transpose() * wrench_net;
 
   wrench_net.head<3>() -=
@@ -733,10 +665,13 @@ MitTarget Controller::compute_cartesian_mit(
     damped_block_wrench(a_ww, d_w_vec, v_ee.tail<3>() - twist_ff.tail<3>());
 
   Eigen::Matrix<double, 6, 1> tau_raw = j_mat.transpose() * wrench_net;
+  Eigen::LDLT<Eigen::Matrix<double, 6, 6>> jjt;
+  const auto factor_jacobian = [&] {
+    jjt.compute(j_mat * j_mat.transpose() + kDlsLambda2 * Eigen::Matrix<double, 6, 6>::Identity());
+  };
   if (admittance_config.enabled) {
     // 阻尼最小二乘映射到关节空间，奇异附近不放大
-    const Eigen::LDLT<Eigen::Matrix<double, 6, 6>> jjt(
-      j_mat * j_mat.transpose() + kDlsLambda2 * Eigen::Matrix<double, 6, 6>::Identity());
+    factor_jacobian();
     // 硬件 kd 以参考关节速度为目标，否则关节空间阻尼会拖拽运动并带出平转耦合
     Eigen::Map<Eigen::Matrix<double, 6, 1>>(out.velocity.data()) =
       j_mat.transpose() * jjt.solve(twist_ff);
@@ -744,6 +679,24 @@ MitTarget Controller::compute_cartesian_mit(
       tau_raw += admittance_config.accel_ff_gain *
         (m_full * (j_mat.transpose() * jjt.solve(acc_ff)));
     }
+  }
+  if (friction_model && friction_error_epsilon > 0.0) {
+    Eigen::Matrix<double, 6, 1> error;
+    error << e_p, e_r;
+    // 仅在运动意图求解中移除外环自由轴；不能只清零误差，否则会要求自由轴保持不动。
+    bool masked = false;
+    for (int i = 0; i < 6; ++i) {
+      if (cart.kp[i] == 0.0) {
+        j_mat.row(i).setZero();
+        error[i] = 0.0;
+        masked = true;
+      }
+    }
+    if (!admittance_config.enabled || masked) {
+      factor_jacobian();
+    }
+    Eigen::Map<Eigen::Matrix<double, 6, 1>>(stiction.motion_error.data()) =
+      j_mat.transpose() * jjt.solve(error);
   }
   for (int i = 0; i < 6; ++i) {
     const double t_max = 8.0 * JOINT_TORQUE_B[i] * JOINT_TORQUE_C[i];
@@ -774,47 +727,37 @@ void Controller::release_mit() {
 void Controller::reset_wrench_estimation() {
   prev_velocity_.reset();
   vel_updated_.reset();
-  joint_acceleration = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-  inertia_torque = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-  external_torque = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-  end_wrench = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  joint_acceleration = {};
+  inertia_torque = {};
+  external_torque = {};
+  end_wrench = {};
 }
 
 Vec6 Controller::update_acceleration(
   const Feedback & sample, const MitTarget & command, double now)
 {
-  const bool has_vel = sample.has_velocity_torque;
-  const Vec6 velocity = has_vel ? sample.velocity : command.velocity;
-  Vec6 accel{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-  if (has_vel) {
-    const Vec6 vel_now = sample.velocity;
-    if (!prev_velocity_.has_value() || !vel_updated_.has_value()) {
-      prev_velocity_ = vel_now;
-      vel_updated_ = now;
-    } else {
-      const double dt_vel = now - *vel_updated_;
-      if ((0.0 <= dt_vel && dt_vel < 0.0015) ||
-          (vel_now == *prev_velocity_ && 0.0 <= dt_vel && dt_vel < 0.0045))
-      {
-        accel = joint_acceleration;
-      } else if (0.0015 <= dt_vel && dt_vel <= 0.2) {
-        const double alpha = dt_vel / (0.04 + dt_vel);
-        for (int i = 0; i < 6; ++i) {
-          accel[i] = (1.0 - alpha) * joint_acceleration[i] +
-                     alpha * ((vel_now[i] - (*prev_velocity_)[i]) / dt_vel);
-        }
-        prev_velocity_ = vel_now;
-        vel_updated_ = now;
-      } else {
-        prev_velocity_ = vel_now;
-        vel_updated_ = now;
-      }
-    }
-  } else {
+  if (!sample.has_velocity_torque) {
     prev_velocity_.reset();
     vel_updated_.reset();
+    joint_acceleration = {};
+    return command.velocity;
   }
-  joint_acceleration = accel;
+  const auto & velocity = sample.velocity;
+  const double dt = vel_updated_ ? now - *vel_updated_ : -1.0;
+  if (prev_velocity_ && dt >= 0.0 && (dt < 0.0015 || (dt < 0.0045 && velocity == *prev_velocity_))) {
+    return velocity;
+  }
+  if (prev_velocity_ && dt >= 0.0015 && dt <= 0.2) {
+    const double alpha = dt / (0.04 + dt);
+    for (int i = 0; i < 6; ++i) {
+      joint_acceleration[i] = (1.0 - alpha) * joint_acceleration[i] +
+                              alpha * ((velocity[i] - (*prev_velocity_)[i]) / dt);
+    }
+  } else {
+    joint_acceleration = {};
+  }
+  prev_velocity_ = velocity;
+  vel_updated_ = now;
   return velocity;
 }
 
@@ -872,39 +815,27 @@ std::pair<Vec6, Vec6> Controller::resolve_adaptive_gains(
 
 void Controller::update_wrench_estimate(
   const MitTarget & command,
-  const Feedback & sample,
-  const Vec6 & resolved_kp,
-  const Vec6 & resolved_kd,
+  const Vec6 & q_meas,
   const Vec6 & velocity,
-  const std::optional<Vec6> & raw_gravity,
-  const std::optional<Vec6> & applied_gravity,
-  const std::optional<Vec6> & raw_friction,
-  const std::optional<Vec6> & applied_friction)
+  const Vec6 & raw_gravity,
+  const Vec6 * raw_friction)
 {
   const bool real_hw = arm_.is_real_hardware();
-  Vec6 q_meas{};
   for (int i = 0; i < 6; ++i) {
-    q_meas[i] = (*sample.position)[i];
-  }
-  for (int i = 0; i < 6; ++i) {
-    const long raw_uint = (resolved_kp[i] > 0.0)
-      ? std::lrint(resolved_kp[i] / MIT_KP_LSB[i])
+    const long raw_uint = (applied_kp[i] > 0.0)
+      ? std::lrint(applied_kp[i] / MIT_KP_LSB[i])
       : 0;
     double kp_eff = 0.0;
     if (raw_uint > 0) {
       kp_eff = real_hw
-        ? (static_cast<double>(std::min<long>(4095, raw_uint)) * MIT_KP_LSB[i])
-        : resolved_kp[i];
+        ? (static_cast<double>(std::min<long>(MIT_KP_STEPS, raw_uint)) * MIT_KP_LSB[i])
+        : applied_kp[i];
     }
-    const double uncomp_g = (raw_gravity.has_value() && applied_gravity.has_value())
-      ? ((*raw_gravity)[i] - (*applied_gravity)[i])
-      : 0.0;
-    const double uncomp_f = (raw_friction.has_value() && applied_friction.has_value())
-      ? ((*raw_friction)[i] - (*applied_friction)[i])
-      : 0.0;
+    const double uncomp_g = raw_gravity[i] - gravity[i];
+    const double uncomp_f = raw_friction ? (*raw_friction)[i] - friction[i] : 0.0;
     external_torque[i] =
       kp_eff * (q_meas[i] - command.position[i]) +
-      resolved_kd[i] * (velocity[i] - command.velocity[i]) -
+      applied_kd[i] * (velocity[i] - command.velocity[i]) -
       command.torque[i] +
       inertia_torque[i] +
       uncomp_g +
@@ -916,7 +847,7 @@ void Controller::update_wrench_estimate(
 
 void Controller::send_mit(
   const MitTarget & command, const Feedback & sample,
-  bool compute_wrench, const Vec6 & spring_tau)
+  bool compute_wrench, const CartesianStiction & stiction)
 {
   std::optional<double> eff_mass;
   std::optional<Vec3> eff_com;
@@ -937,18 +868,12 @@ void Controller::send_mit(
   }
   gravity_updated = now;
 
-  Vec6 q_meas{};
+  const Vec6 q_meas = sample.joint_positions();
   Vec6 position_errors{};
   for (int i = 0; i < 6; ++i) {
-    q_meas[i] = (*sample.position)[i];
     position_errors[i] = command.position[i] - q_meas[i];
   }
   const Vec6 step_target_vel = update_target_velocity(command.position, dt);
-  Vec6 target_velocities{};
-  for (int i = 0; i < 6; ++i) {
-    target_velocities[i] =
-      (std::abs(command.velocity[i]) > 1e-9) ? command.velocity[i] : step_target_vel[i];
-  }
   const bool is_cart_mit = cartesian_mit_target.has_value();
   const Vec6 base_kd = resolve_kd(command.kp, command.kd);
   const auto [effective_kp, resolved_kd] = is_cart_mit
@@ -991,20 +916,21 @@ void Controller::send_mit(
     }
     if (is_cart_mit) {
       const double stiction_kp = (kp[i] > 0.0) ? kp[i] : effective_kp[i];
-      stiction_errors[i] = spring_tau[i] / stiction_kp;
+      stiction_errors[i] = stiction.spring_tau[i] / stiction_kp;
       stiction_target_vels[i] = command.velocity[i];
     } else if (has_ref_vel) {
       stiction_target_vels[i] = command.velocity[i];
     } else {
       stiction_errors[i] = position_errors[i];
-      stiction_target_vels[i] = target_velocities[i];
+      stiction_target_vels[i] = step_target_vel[i];
     }
   }
   const Vec6 raw_friction = friction_model.has_value()
     ? friction_model->torques(
         q_meas, friction_velocity, stiction_errors, stiction_target_vels,
         raw_gravity, static_frictions,
-        friction_error_epsilon, friction_velocity_epsilon, active_imp)
+        friction_error_epsilon, friction_velocity_epsilon, active_imp,
+        1.0, 1.0, stiction.motion_error)
     : Vec6{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   Vec6 f_vec{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   if (friction_scale_applied != 0.0) {
@@ -1045,14 +971,7 @@ void Controller::send_mit(
   output_torque = out.torque;
 
   if (compute_wrench) {
-    bool any_acc = false;
-    for (double a : joint_acceleration) {
-      if (a != 0.0) {
-        any_acc = true;
-        break;
-      }
-    }
-    if (any_acc) {
+    if (joint_acceleration != Vec6{}) {
       const std::string eff_name = effector.has_value() ? effector->model : "teaching_handle";
       const Vec6 inertias = gravity_model.has_value()
         ? gravity_model->inertias(q_meas, eff_name, eff_mass, eff_com)
@@ -1061,11 +980,9 @@ void Controller::send_mit(
         inertia_torque[i] = inertias[i] * joint_acceleration[i];
       }
     } else {
-      inertia_torque = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+      inertia_torque = {};
     }
-    update_wrench_estimate(
-      command, sample, effective_kp, resolved_kd, velocity,
-      raw_gravity, g_vec, raw_friction, f_vec);
+    update_wrench_estimate(command, q_meas, velocity, raw_gravity, &raw_friction);
   }
 
   const bool external_grip_active =
@@ -1125,10 +1042,10 @@ Feedback Controller::watchdog(bool compute_wrench) {
       sample = healthy();
       const double now = clock_();
       MitTarget command;
-      Vec6 spring_tau{};
+      CartesianStiction stiction{};
       const bool fresh_rx = mit_received.has_value() && (now - *mit_received <= 0.2);
       if (fresh_rx && cartesian_mit_target.has_value()) {
-        command = compute_cartesian_mit(*cartesian_mit_target, *sample, spring_tau);
+        command = compute_cartesian_mit(*cartesian_mit_target, *sample, stiction);
       } else if (fresh_rx && mit_target.has_value()) {
         command = *mit_target;
       } else {
@@ -1140,25 +1057,23 @@ Feedback Controller::watchdog(bool compute_wrench) {
         }
         command = gravity_command(*sample);
       }
-      const bool ready = (sample->status->ctrl_mode == 1 && sample->status->mode_feedback == 6);
-      if (!ready) {
-        if (sample->status->ctrl_mode == 0 || sample->status->ctrl_mode == 2) {
-          if (sample->status->teach_status == 1) {
-            arm_.mode("hold");
-            return *sample;
-          }
-          send_mit(command, *sample, compute_wrench, spring_tau);
-          arm_.mode("mit");
-          hold_reason.clear();
+      const auto & status = *sample->status;
+      const bool ready = status.ctrl_mode == 1 && status.mode_feedback == 6;
+      if (ready) {
+        mit_ready = true;
+      } else if (status.ctrl_mode == 0 || status.ctrl_mode == 2) {
+        if (status.teach_status == 1) {
+          arm_.mode("hold");
           return *sample;
         }
+      } else {
         if (mit_ready || now - mit_started > 0.2) {
           throw std::invalid_argument("Arm did not acknowledge or left external MIT mode");
         }
         return *sample;
       }
-      mit_ready = true;
-      send_mit(command, *sample, compute_wrench, spring_tau);
+      send_mit(command, *sample, compute_wrench, stiction);
+      if (!ready) arm_.mode("mit");
       hold_reason.clear();
     } catch (const std::exception & error) {
       hold_reason = error.what();
@@ -1170,24 +1085,21 @@ Feedback Controller::watchdog(bool compute_wrench) {
         if (compute_wrench && sample.has_value() && sample->position.has_value() &&
             last_mit_command_.has_value())
         {
-          inertia_torque = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+          inertia_torque = {};
           std::optional<double> eff_mass;
           std::optional<Vec3> eff_com;
           if (effector.has_value()) {
             eff_mass = effector->mass_kg;
             eff_com = effector->com_m;
           }
-          Vec6 q_meas{};
-          for (int i = 0; i < 6; ++i) q_meas[i] = (*sample->position)[i];
+          const Vec6 q_meas = sample->joint_positions();
           const Vec6 raw_g = gravity_model.has_value()
             ? gravity_model->torques(q_meas, eff_mass, eff_com)
             : gravity_torques(q_meas, eff_mass, eff_com);
           const Vec6 vel = sample->has_velocity_torque
             ? sample->velocity
             : last_mit_command_->velocity;
-          update_wrench_estimate(
-            *last_mit_command_, *sample, applied_kp, applied_kd, vel,
-            raw_g, gravity, std::nullopt, std::nullopt);
+          update_wrench_estimate(*last_mit_command_, q_meas, vel, raw_g, nullptr);
         }
       } catch (const std::exception & send_error) {
         throw std::invalid_argument(

@@ -241,7 +241,8 @@ input[type="number"]:focus { outline: none; border-color: var(--primary); box-sh
 
 .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.grid-2 label, .grid-3 label, .pose-col label {
+.kp-grid { grid-template-columns: repeat(3, minmax(0, 1fr)) auto; align-items: end; }
+.grid-2 label, .grid-3 label:not(.switch-label), .pose-col label {
   display: flex;
   flex-direction: column;
   gap: 3px;

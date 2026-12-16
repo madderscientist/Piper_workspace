@@ -607,6 +607,67 @@ TEST(PiperXDriverCppTest, ControllerAdaptiveStiffnessStictionGripperAndWrenchLaw
   EXPECT_DOUBLE_EQ(ctrl.adaptive_stiffness_scale_applied, 2.0);
 }
 
+TEST(PiperXDriverCppTest, CartesianToolFrameImpedance) {
+  MockArm arm;
+  arm.pos_ = {{0.2, 0.9, -1.1, 0.3, -0.5, 0.4, 0.0}};
+  Controller ctrl(
+    arm, [] { return 1.0; }, std::nullopt, 0.0, std::nullopt, 0.0, std::nullopt,
+    0.05, 0.02, 5.0, 0.0, 0.08, 3.0, 0.0, Vec6{}, Vec6{});
+  ctrl.start_mit();
+  const Vec6 q{{0.2, 0.9, -1.1, 0.3, -0.5, 0.4}};
+  CartesianMitTarget cmd;
+  cmd.tool_offset = {{0., 0., 0.14}};
+  cmd.kp = {{0., 0., 400., 8., 0., 0.}};
+  cmd.use_tool_frame = true;
+  const auto fk = fast_fk(q, cmd.tool_offset);
+  const auto & r = fk.rots[5];
+  const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> axes(&r[0][0]);
+  const Eigen::Quaterniond goal(axes * Eigen::AngleAxisd(0.05, Eigen::Vector3d::UnitX()));
+  cmd.quat_wxyz = {{goal.w(), goal.x(), goal.y(), goal.z()}};
+  for (int i = 0; i < 3; ++i) {
+    cmd.position[i] = fk.centers[6][i] + 0.01 * r[i][0] + 0.005 * r[i][2];
+  }
+  ctrl.cartesian_mit(cmd);
+  ctrl.watchdog(false);
+  ASSERT_TRUE(arm.mit_out_);
+  const auto jac = geometric_jacobian(q, cmd.tool_offset, "base_link");
+  for (int j = 0; j < 6; ++j) {
+    double z = 0., rx = 0.;
+    for (int i = 0; i < 3; ++i) {
+      z += r[i][2] * jac[i][j];
+      rx += r[i][0] * jac[i + 3][j];
+    }
+    const auto & out = *arm.mit_out_;
+    EXPECT_NEAR(out.kp[j] * (out.position[j] - q[j]) + out.torque[j], 2. * z + 0.4 * rx, 1e-6);
+  }
+}
+
+TEST(PiperXDriverCppTest, CartesianAdmittanceFollowsMeasuredAxes) {
+  CartesianAdmittance adm;
+  CartesianAdmittanceConfig cfg;
+  cfg.max_rot_lag_rad = 0.;
+  CartesianMitTarget cmd;
+  cmd.use_tool_frame = true;
+  cmd.kp = {{0., 0., 400., 0., 0., 10.}};
+  cmd.position = {{0.01, 0., 0.}};
+  cmd.quat_wxyz = {{std::cos(0.05), std::sin(0.05), 0., 0.}};
+  const auto base = Eigen::Matrix3d::Identity();
+  const auto tilted = Eigen::AngleAxisd(detail::kPi / 2, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  const auto tick = [&](const Eigen::Matrix3d & measured, double t) {
+    adm.step(cmd, Eigen::Vector3d::Zero(), measured, {}, cfg, t);
+  };
+  tick(base, 1.);
+  EXPECT_TRUE(adm.ref_linear_velocity().isZero());
+  EXPECT_TRUE(adm.ref_angular_velocity().isZero());
+  // Same command: measured link6 +Z now points along base +X.
+  tick(tilted, 1.005);
+  EXPECT_GT(adm.ref_linear_velocity().x(), 0.);
+  EXPECT_GT(adm.ref_angular_velocity().x(), 0.);
+  tick(base, 1.010);
+  EXPECT_GT(adm.ref_linear_velocity().x(), 0.);
+  EXPECT_NEAR(adm.ref_linear_velocity().z(), 0., 1e-12);
+}
+
 TEST(PiperXDriverCppTest, CartesianDecoupledDampingAndAdmittance) {
   MockArm arm("can0");
   arm.pos_ = {{0.2, 0.9, -1.1, 0.3, -0.5, 0.4, 0.0}};
@@ -904,6 +965,57 @@ TEST(PiperXDriverCppTest, CartesianDecoupledDampingAndAdmittance) {
   EXPECT_LT(prev_err, 0.05);
 }
 
+TEST(PiperXDriverCppTest, CartesianBreakawayCombinesSpringAndMotion) {
+  MockArm arm;
+  const Vec6 q{{-0.43052, 1.13342, -0.96182, 0.62326, -0.24358, -0.27051}};
+  ArmFrictionModel fm;
+  for (int i = 0; i < 6; ++i) {
+    arm.pos_[i] = q[i];
+    fm.joints[i + 1].fs = 1.0;
+  }
+  const Vec6 base_kp{{17., 16., 15., 4., 3., 3.}};
+  Controller ctrl(
+    arm, [] { return 1.0; }, std::nullopt, 0.0, std::nullopt, 1.0, fm,
+    0.05, 0.02, 5.0, 0.0, 0.08, 3.0, 0.0, base_kp, Vec6{});
+  ctrl.start_mit();
+
+  CartesianMitTarget cmd;
+  cmd.tool_offset = {{0., 0., 0.22}};
+  cmd.kp = {{400., 400., 400., 12., 12., 12.}};
+  cmd.use_tool_frame = true;
+  const auto fk = fast_fk(q, cmd.tool_offset);
+  const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> r(&fk.rots[5][0][0]);
+  const Eigen::Quaterniond quat(r);
+  cmd.quat_wxyz = {{quat.w(), quat.x(), quat.y(), quat.z()}};
+  const auto jog = [&](double x, double z) {
+    for (int i = 0; i < 3; ++i) {
+      cmd.position[i] = fk.centers[6][i] + r(i, 0) * x + r(i, 2) * z;
+    }
+    ctrl.cartesian_mit(cmd);
+    ctrl.watchdog(false);
+  };
+
+  // 末端 +Z 10 mm：J2 两路同向；J4 弹簧力矩近零，但保姿态运动需要约 -33 mrad。
+  jog(0., 0.01);
+  EXPECT_NEAR(ctrl.friction[1], std::tanh(1.276565 / (base_kp[1] * 0.05)), 1e-5);
+  EXPECT_NEAR(ctrl.friction[3], std::tanh(-0.033226 / 0.05), 1e-5);
+  EXPECT_NEAR(arm.mit_out_->torque[3], ctrl.friction[3], 1e-8);
+
+  // 末端 +X 时 J4 两路反向，在各自归一化后抵消。
+  jog(0.01, 0.);
+  EXPECT_NEAR(ctrl.friction[3], std::tanh(-0.344325 / (base_kp[3] * 0.05)) +
+    std::tanh(0.004953 / 0.05), 1e-5);
+
+  // 只保留 Z 时不再要求保持其余五轴；自由轴上的目标偏差也不驱动补偿。
+  cmd.kp = {{0., 0., 400., 0., 0., 0.}};
+  jog(0.01, 0.01);
+  EXPECT_NEAR(ctrl.friction[3], 0., 1e-7);
+  jog(0.01, 0.);
+  for (double torque : ctrl.friction) {
+    EXPECT_NEAR(torque, 0., 1e-10);
+  }
+}
+
 TEST(PiperXDriverCppTest, CartesianAdmittanceBreakawayStictionAndDampingIsolation) {
   const Vec6 base_kp{{17.0, 16.0, 15.0, 4.0, 3.0, 3.0}};
   const Vec6 base_kd{{6.0, 6.0, 3.0, 0.6, 0.4, 0.1}};
@@ -986,12 +1098,19 @@ TEST(PiperXDriverCppTest, CartesianAdmittanceBreakawayStictionAndDampingIsolatio
     return std::tuple{v_ref, tau_s, ctrl.friction[1], tau_total, tau_imp};
   };
 
-  // 1. 导纳二阶低通速度前馈衰减到极小非零尾段时，纯弹簧力矩仍驱动破静摩擦补偿并实际输出破静摩擦力矩
+  // 1. 导纳尾段 J2 的运动意图与弹簧反向；抵消后仍要有足够的破静力矩。
   const auto [v_ref, tau_s, f_zero, total_zero, imp_zero] = run_tail(0.0);
   ASSERT_GT(std::abs(v_ref), 1e-9);
   ASSERT_LT(std::abs(v_ref), 1e-4);
   ASSERT_LT(tau_s, j2.fs);
-  EXPECT_NEAR(f_zero, 0.88 * j2.torque(q_now[1], v_ref, tau_s / base_kp[1], v_ref), 1e-9);
+  const double dz = tau_s / (800.0 * j_mat(2, 1));
+  const Eigen::Matrix<double, 6, 1> dq =
+    (j_mat.transpose() * j_mat + 1e-4 * Eigen::Matrix<double, 6, 6>::Identity())
+    .ldlt().solve(j_mat.row(2).transpose() * dz);
+  ASSERT_LT(dq[1], 0.);
+  const double spring_ff = j2.torque(q_now[1], v_ref, tau_s / base_kp[1], v_ref);
+  const double motion_ff = (1.0 - std::abs(std::tanh(v_ref / j2.v0))) * j2.fs * std::tanh(dq[1] / 0.05);
+  EXPECT_NEAR(f_zero, 0.88 * (spring_ff + motion_ff), 1e-9);
   EXPECT_GT(total_zero, j2.fs);
 
   // 2. 实测关节速度只影响软件阻尼阻抗，绝不泄漏到笛卡尔静摩擦补偿

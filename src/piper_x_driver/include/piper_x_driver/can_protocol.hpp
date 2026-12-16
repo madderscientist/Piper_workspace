@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -19,23 +20,16 @@ inline constexpr double MAX_GRAVITY_OFFSET = 1.0;
 inline constexpr double MIT_POSITION_LIMIT = 12.5;
 inline constexpr int SOCKETCAN_RCVBUF_REQUEST = 65536;
 
-inline constexpr std::array<double, 6> MIT_KP_LSB = {{
-  24.75 * 500.0 / 4095.0,
-  24.75 * 500.0 / 4095.0,
-  28.41 * 500.0 / 4095.0,
-  2.10 * 500.0 / 4095.0,
-  1.36 * 500.0 / 4095.0,
-  1.0 * 500.0 / 4095.0,
-}};
+constexpr Vec6 mit_gain_lsb(double span) {
+  Vec6 steps{};
+  for (size_t i = 0; i < steps.size(); ++i) {
+    steps[i] = MIT_GAIN_SCALE[i] * span / MIT_KP_STEPS;
+  }
+  return steps;
+}
 
-inline constexpr std::array<double, 6> MIT_KD_LSB = {{
-  24.75 * 10.0 / 4095.0,
-  24.75 * 10.0 / 4095.0,
-  28.41 * 10.0 / 4095.0,
-  2.10 * 10.0 / 4095.0,
-  1.36 * 10.0 / 4095.0,
-  1.0 * 10.0 / 4095.0,
-}};
+inline constexpr Vec6 MIT_KP_LSB = mit_gain_lsb(MIT_KP_MAX);
+inline constexpr Vec6 MIT_KD_LSB = mit_gain_lsb(MIT_KD_SPAN);
 
 inline constexpr std::array<double, 6> JOINT_TORQUE_K = {{
   1.18125, 1.65375, 1.18125, 0.9576, 0.9576, 0.9576
@@ -46,14 +40,13 @@ inline constexpr std::array<double, 6> JOINT_TORQUE_B = {{
 inline constexpr std::array<double, 6> JOINT_TORQUE_C = {{
   1.0, 1.0, 1.0, 1.0723, 1.016565, 0.813252
 }};
-inline constexpr std::array<double, 6> HIGH_SPD_TORQUE_SCALE = {{
-  1.18125 * 4.0 * 1.0,
-  1.65375 * 2.5 * 1.0,
-  1.18125 * 4.0 * 1.0,
-  0.9576 * 1.2 * 1.0723,
-  0.9576 * 0.8 * 1.016565,
-  0.9576 * 1.0 * 0.813252,
-}};
+inline constexpr Vec6 HIGH_SPD_TORQUE_SCALE = [] {
+  Vec6 scale{};
+  for (size_t i = 0; i < scale.size(); ++i) {
+    scale[i] = JOINT_TORQUE_K[i] * JOINT_TORQUE_B[i] * JOINT_TORQUE_C[i];
+  }
+  return scale;
+}();
 
 inline constexpr std::array<const char *, 11> FEEDBACK_FIELDS = {{
   "joint12(0x2A5)", "joint34(0x2A6)", "joint56(0x2A7)",
@@ -98,6 +91,7 @@ struct CartesianMitTarget {
   std::array<double, 4> quat_wxyz{{1.0, 0.0, 0.0, 0.0}};
   Vec3 tool_offset{{0.0, 0.0, 0.0}};
   Vec6 kp{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+  bool use_tool_frame{false};
 };
 
 struct Feedback {
@@ -111,6 +105,18 @@ struct Feedback {
   Vec6 torque{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   double gripper_velocity{0.0};
   double gripper_force{0.0};
+
+  // 使能只要求六关节，失能还需确认夹爪已关闭驱动。
+  bool power_matches(bool on) const noexcept {
+    return std::all_of(enabled.begin(), enabled.begin() + (on ? 6 : 7),
+      [on](bool state) { return state == on; });
+  }
+
+  Vec6 joint_positions() const {
+    Vec6 q{};
+    std::copy_n(position.value().begin(), q.size(), q.begin());
+    return q;
+  }
 };
 
 inline constexpr double normalize_feedback_age(double now, double stamp) noexcept {

@@ -128,7 +128,7 @@ ros2 launch piper_x_driver all_arms.launch.py rate_hz:=200.0
 ros2 launch piper_x_driver power_off.launch.py
 ```
 
-- **启动行为**：连接 CAN 后自动发送 `0x470: 0xFC` 恢复 200 Hz 周期反馈，使能六关节（夹爪零力释放），以当前实测角度为初始目标进入外部 `mit` 模式。
+- **启动行为**：先加载重力模型并准备遥测，再发送 `0x470: 0xFC` 退出原生拖动、恢复周期反馈。驱动校验固件，按 CAN 帧到达事件等待关节角、夹爪、整臂状态及六轴使能反馈齐备且新鲜，不再每隔 `20 ms` 轮询。完成故障检查、使能六关节（夹爪零力释放）并确认六轴已使能后，以当前实测角度预装首组补偿，再切入外部 `mit` 模式。等待反馈和切换模式期间仍可能下沉，驱动不会自动回到启动前的姿态。
 - **退出行为**：`Ctrl+C` 停止驱动节点时，底层自动切入固件原生零力拖动模式（`0x470: 0xFA` + `0x191: mode=0`）。
 - **无外部指令回退**：当上层节点（如 `piper_teaching` 或 Dashboard MIT 调试滑块）停止发送 `command/mit` 超过 `0.2 s` 时，驱动保持 `mit` 模式，自动以当前实测位置 `sample.position[:6]` 和预设 `debug_kp / debug_kd` 维持重力与摩擦力补偿。
 
@@ -172,11 +172,12 @@ $$
 
 针对末端加装力传感器或长短可变工具的柔顺接触任务（不使用固件原生法兰位置模式 `0x152..0x154`），驱动在 `mode == 'mit'` 下同时监听 `command/mit` 与 `command/cartesian_mit`：
 
+- **刚度坐标系**：`use_tool_frame=false`（默认）时，`kp` 按基座轴排列；`true` 时，平移和旋转刚度均按当前实测 `link6` 轴排列，驱动每 5 ms 根据反馈更新方向，不使用目标姿态。直接阻抗和外环导纳均适用。例如 `[0,0,K,0,0,0]` 的恢复力仅沿所选 Z 轴；平移三轴等刚度且转动三轴等刚度时，切换坐标系不改变弹簧效果。目标 TCP 位置、姿态和导纳参考始终在基座系，`tool_offset` 始终在 `link6` 系。升级消息后需统一重新构建并重启相关发布端和订阅端，不要混用不同版本的消息。
 - **双话题互斥接管与统一超时回退**：两者共享 `0.2 s` 看门狗计时窗口，最新收到哪一路目标即立即生效并清空另一路目标，无需切换驱动模式；超时未收到新目标时统一回退至当前实测姿态重力支撑并自动重置导纳状态。
 - **200 Hz 内环频率分频 + 任务空间分块解耦阻尼**：当 `cartesian_mit_target` 生效时，`Controller::compute_cartesian_mit` 每个 `5 ms` 周期读取最新关节位置/速度反馈，按消息携带的实时 `tool_offset`（**相对于最后一个关节 J6 输出法兰端面中心**、在驱动 `link6` 坐标系下的 `[x, y, z] m`）计算正运动学与基座系 $6 \times 6$ 几何雅可比 $J(q, r_{\text{tool}})$：
   - **20 kHz 高通电机 ESC 阻尼**：对质量归一化刚度 $M^{-1/2} K_q M^{-1/2}$ 做特征分解，按高通权重 $w_{\text{hf}} = \omega^2 / (\omega^2 + 22^2)$ 仅把 $>22\text{ rad/s}$ 的腕部高频模态与 `10 ms` CAN 延迟负阻尼交给电机硬件 `kd`，避免低频主运动被关节空间对角阻尼拉偏；导纳开启时 MIT 速度目标为虚拟滑块速度前馈经阻尼最小二乘折算的关节速度 $\dot q_{\text{ref}} = J^{+}[v_{\text{ff}};\omega_{\text{ff}}]$，硬件 `kd` 只阻尼相对参考的偏差；
   - **200 Hz 任务空间分块解耦阻尼（$3\times 3$ 闭式解析降维）**：平动块与转动块独立由移动度矩阵 $A_{vv} = J_v M^{-1} J_v^T$、$A_{\omega\omega} = J_\omega M^{-1} J_\omega^T$ 构造 $3\times 3$ 对称阵 $G_b = D_b^{1/2} A_{bb} D_b^{1/2}$，经闭式特征分解按 `22 s⁻¹` 速率上限逐模态裁剪，与弹簧力合并后单次投影 $\tau_{\text{raw}} = J^T(\mathcal{F}_{\text{spring}} - \mathcal{F}_{\text{damp}})$，在机器精度内严格保持半正定无源与零平转耦合；
-  - **载波守恒折合**：将 $\tau_{\text{cart}}$ 守恒折合进整数量化步长的正载波刚度 $k_{p,\text{foc}, i} \approx (J^T K J)_{ii}$（至少 $m_i \cdot \text{MIT\_KP\_LSB}_i$）。折合后总力矩为 $\tau_{\text{cart}}(q_{\text{meas}}) + k_{p,\text{foc}}(q_{\text{meas}} - q)$，即关节空间刚度对角项由电机 ~20 kHz 硬件环执行、不经过约 20 ms 的软件环延迟，只剩非对角耦合项由软件延迟执行；弹簧中心按参考关节速度外推 `18 ms`，跟随参考运动时不产生关节空间拖拽（跳过关节自适应刚度 $s_a$，静摩擦破除按扣阻尼前的纯笛卡尔弹簧力矩 $J^T K_p [p_{\text{des}}-p_{\text{curr}}; e_R]$ 除以配置 `kp` 并结合参考关节速度驱动，不引入实测速度阻尼反馈），再经 `send_mit` 叠加重力与摩擦补偿编码为标准 `0x151 + 0x15A..0x15F` MIT CAN 报文下发。
+  - **载波守恒折合**：将 $\tau_{\text{cart}}$ 守恒折合进整数量化步长的正载波刚度 $k_{p,\text{foc}, i} \approx (J^T K J)_{ii}$（至少 $m_i \cdot \text{MIT\_KP\_LSB}_i$）。折合后总力矩为 $\tau_{\text{cart}}(q_{\text{meas}}) + k_{p,\text{foc}}(q_{\text{meas}} - q)$，即关节空间刚度对角项由电机 ~20 kHz 硬件环执行、不经过约 20 ms 的软件环延迟，只剩非对角耦合项由软件延迟执行；弹簧中心按参考关节速度外推 `18 ms`，跟随参考运动时不产生关节空间拖拽。笛卡尔模式跳过关节自适应刚度 $s_a$，静摩擦补偿合并弹簧和运动两路意图（见下文），再经 `send_mit` 叠加重力与摩擦补偿编码为标准 `0x151 + 0x15A..0x15F` MIT CAN 报文下发。
 - **200 Hz 合并外环各向同性导纳（可选，默认关闭）**：当 ROS 参数 `admittance_enabled:=true` 时，驱动在同一 200 Hz 周期内先经 `CartesianAdmittance::step` 运行 6 维标量各向同性解耦导纳（订阅 `admittance_wrench_topic`，默认 `wrench_stamped`，兼容 `link6` / `base_link` / `wrench_sensor` 帧，先按消息时间戳在传感器原始速率上逐帧一阶低通（抽样前抗混叠），再自动按 `tool_offset` 做力臂搬移并施加各向同性范数死区、速度限幅、防 windup 滞后钳位与断流安全退化），输出参考位姿 $(p_{\text{ref}}, R_{\text{ref}})$ 与高刚度跟踪目标给上述内环执行，使自由空间移动方向与外力顺应方向严格各向同性且无平转耦合。常用动态参数：`admittance_enabled`、`admittance_mass_kg`（`2.0`）、`admittance_inertia_kgm2`（`0.06`）、`admittance_damping_ratio`（`0.95`）、`admittance_inner_kp_pos`（`800.0`）、`admittance_inner_kp_rot`（`24.0`）、`admittance_accel_ff_gain`（`0.5`，参考加速度惯量前馈比例 $\tau \mathrel{+}= \beta M(q) J^{-1} a_{\text{ff}}$，`0` 关闭）、`admittance_wrench_lpf_hz`（`25.0`）、`admittance_force_deadzone_n`（`0.35`）、`admittance_torque_deadzone_nm`（`0.02`）、`admittance_max_vel_mps`（`0.5`）、`admittance_max_omega_radps`（`2.0`）、`admittance_max_pos_lag_m`（`0.05`）、`admittance_max_rot_lag_rad`（`0.35`）、`admittance_wrench_timeout_s`（`0.1`）。
 
 ---
@@ -268,12 +269,16 @@ $$
 
 `friction_config` 和 `gravity_config` 支持绝对路径或相对于臂文件实际所在目录的路径（先解析软链接），不依赖启动命令的当前目录。示范使用 `../calibration/arm_1_friction.yaml` 这样的相对路径。运行时向标定工具提供解析后的绝对路径，保存机械臂配置时保留 YAML 中原有的路径写法。
 
-每轮控制周期，驱动读取当前六轴实测关节角 $q_{1..6}$ 与实测角速度 $\dot{q}_{1..6}$，调用 `ArmFrictionModel.torques(q, dq)` 计算六轴摩擦力矩 $f_i(q_i, \dot{q}_i)$（含 Stribeck 干摩擦、粘滞阻尼、方向相关的周期性啮合摩擦调制 $\tau_{\text{mod}}$ 以及方向无关的齿槽转矩 $\tau_{\text{cog}}$）。若某关节下发的 MIT 速度参考非零，则以参考速度代替实测 $\dot{q}_i$ 计算动摩擦与过渡门控，避免速度测量噪声引起换向自激；静摩擦分支上，关节 MIT 在参考速度非零时只由参考速度驱动、参考为零时用位置误差与目标速度，末端笛卡尔 MIT 始终由扣阻尼前的纯弹簧力矩 $\tau_{\text{spring}, i} / k_{p, i}$ 与参考速度 $\dot{q}_{\text{ref}, i}$ 共同驱动（避免导纳低通速度衰减到极小值时吞掉静摩擦破除，同时不引入实测速度阻尼反馈）。
+每轮控制周期，驱动读取当前六轴实测关节角 $q_{1..6}$ 与实测角速度 $\dot{q}_{1..6}$，调用 `ArmFrictionModel.torques(q, dq)` 计算六轴摩擦力矩 $f_i(q_i, \dot{q}_i)$（含 Stribeck 干摩擦、粘滞阻尼、方向相关的周期性啮合摩擦调制 $\tau_{\text{mod}}$ 以及方向无关的齿槽转矩 $\tau_{\text{cog}}$）。若某关节下发的 MIT 速度参考非零，则以参考速度代替实测 $\dot{q}_i$ 计算动摩擦与过渡门控，避免速度测量噪声引起换向自激；静摩擦分支上，关节 MIT 在参考速度非零时只由参考速度驱动、参考为零时用位置误差与目标速度。
 
 - **静摩擦死区克服（Breakaway Stiction Feedforward）**：
   针对位置跟踪时的静摩擦死区 $2\tau_f / k_p$，以跟踪位置误差 $e_i = q_{\text{cmd}, i} - q_i$ 为主、阶梯保持时长还原的目标速度 $\dot{q}_{\text{target}, i}$ 为辅构造平滑破静驱动：
   $$\tau_{\text{stiction}, i} = \max\!\bigl(0,\ \mu_i |G_i| + \tau_{0, i} + \tau_{\text{mod}, i}(q_i)\bigr)\tanh\!\left(\frac{e_i}{\varepsilon_e} + \frac{\dot{q}_{\text{target}, i}}{\varepsilon_v}\right)$$
   当关节静止（$\dot{q}_i = 0$）但滞后于目标时输出平滑破静力矩，随 $|\dot{q}_i|$ 增长经 $\tanh(|\dot{q}_i| / v_{0,i})$ 平滑过渡到运动态 Stribeck + 齿槽补偿；当关节已到位（$e_i = 0, \dot{q}_{\text{target}, i} = 0$）或处于零刚度自由拖动（$k_{p,i}=0$）时严格为 $0$。
+  - **笛卡尔 MIT** 将上式的 `tanh` 系数替换为两路有符号 OR：$c_i=\max(0,a_i,b_i)+\min(0,a_i,b_i)$。同向取较大幅值，反向抵消，不叠加两份静摩擦力矩。
+    - 弹簧意图 $a_i=\tanh((\tau_{\text{spring},i}/k_{p,i})/\varepsilon_e+\dot q_{\text{ref},i}/\varepsilon_v)$，使用扣阻尼前的弹簧力矩、关节标称刚度和原有参考速度。
+    - 运动意图 $b_i=\tanh(\Delta q_i/\varepsilon_e)$，其中 $\Delta q=J_A^T(J_AJ_A^T+10^{-4}I)^{-1}e_A$。按所选刚度坐标系，仅保留命令 `kp` 非零的任务行 $A$，不约束自由轴。直接阻抗使用目标与实测之差，导纳使用积分器参考与实测之差，不改变导纳速度、加速度前馈。
+    - 即使某关节的弹簧力矩为零，协同运动所需的关节位移仍可触发补偿。该位移只用于静摩擦前馈，不累积为关节目标；接触时补偿也可能改变接触力。
 - **误差自适应刚度（Adaptive Stiffness）**：
   通过无量纲归一化幂律在小误差精细跟踪区提高刚度、大误差处平滑退回标称 $k_{p,i}$，阻尼按 $\sqrt{\cdot}$ 同步缩放以保持阻尼比恒定：
   $$k_{p, i}' = k_{p, i}\left(1 + \frac{s_a}{(|e_i| / b)^p + 1}\right), \qquad k_{d, i}' = k_{d, i}\sqrt{\frac{k_{p, i}'}{k_{p, i}}}$$
@@ -369,7 +374,7 @@ $$
 | `command/joints` | [`JointCommand`](../piper_x_interfaces/msg/JointCommand.msg) | Reliable, Depth 10 | `position[6]`（`rad`）+ `speed_percent`（`1..100`）。`joint` 模式下发 `0x151` + `0x155..157`；`mit` 模式下仅更新 MIT 目标位置 `position[6]`（保留当前或预设 `kp/kd/velocity/torque`） |
 | `command/cartesian` | [`CartesianCommand`](../piper_x_interfaces/msg/CartesianCommand.msg) | Reliable, Depth 10 | `pose[6]`（`[x,y,z,roll,pitch,yaw]`，`m/rad`）+ `speed_percent`（`1..100`）；需先通过 `set_mode` 选择 `point`（MoveP）或 `linear`（MoveL），每次下发时驱动将 `0x151`（速度与模式）与 `0x152..154` 目标帧合并批量发送 |
 | `command/mit` | [`MitCommand`](../piper_x_interfaces/msg/MitCommand.msg) | Best-Effort, Depth 5 | 六轴关节侧 `position[6]`（`±12.5 rad`）、`velocity[6]`（`±45 rad/s`）、`kp[6]`（`0..500 Nm/rad`）、`kd[6]`（传入 `< 0` 如 `-1.0` 时由驱动自动推导最大临界阻尼）、`torque[6]`（额外前馈 `Nm`）；与 `command/cartesian_mit` 互斥接管，输入超时窗口 `0.2 s`，每周期驱动将 `0x151` MIT 保活帧与 `0x15A..15F` 六轴帧合并批量下发 |
-| `command/cartesian_mit` | [`CartesianMitCommand`](../piper_x_interfaces/msg/CartesianMitCommand.msg) | Best-Effort, Depth 5 | `base_link` 系目标位置 `position[3]`（`m`）、`link6` 目标姿态四元数 `quat_wxyz[4]`、**相对于最后一个关节 J6 输出法兰端面中心**的 `link6` 系实时工具偏移 `tool_offset[3]`（`m`）与笛卡尔刚度 `kp[6]`（200 Hz 任务空间解耦阻尼与 20 kHz 高通电机阻尼自动生成；开启 `admittance_enabled` 时自动串联同频外环各向同性导纳）；与 `command/mit` 互斥接管，经 `0x151 + 0x15A..15F` MIT 报文下发 |
+| `command/cartesian_mit` | [`CartesianMitCommand`](../piper_x_interfaces/msg/CartesianMitCommand.msg) | Best-Effort, Depth 5 | `base_link` 系目标位置 `position[3]`（`m`）、`link6` 目标姿态四元数 `quat_wxyz[4]`、**相对于最后一个关节 J6 输出法兰端面中心**的 `link6` 系实时工具偏移 `tool_offset[3]`（`m`）、笛卡尔刚度 `kp[6]` 与刚度轴选择 `use_tool_frame`（见 2.1）。200 Hz 任务空间解耦阻尼与 20 kHz 高通电机阻尼自动生成；开启 `admittance_enabled` 时自动串联同频外环导纳。与 `command/mit` 互斥接管，经 `0x151 + 0x15A..15F` MIT 报文下发 |
 | `wrench_stamped` | `geometry_msgs/msg/WrenchStamped` | SensorData | 由 `admittance_wrench_topic` 指定（默认 `wrench_stamped`），供 200 Hz 合并外环导纳读取外部六维力（兼容 `link6`、`base_link` 与旧 `wrench_sensor` 帧） |
 | `command/gripper` | [`GripperCommand`](../piper_x_interfaces/msg/GripperCommand.msg) | Best-Effort, Depth 5 | 夹爪总开度 `width`（`0..0.1 m`）与力控参数 `effort`（`0..5`；配置了夹爪摩擦模型时自动叠加非周期摩擦补偿；`effort <= 0` 为释放或被动捏合摩擦辅助），下发 `0x159` |
 
@@ -400,9 +405,10 @@ ros2 run piper_x_driver web --port 8094
 ```
 
 - **末端虚拟质量与导纳参数**：在线读写驱动动态 ROS 参数（`admittance_enabled`、`admittance_mass_kg`、`admittance_inertia_kgm2`、`admittance_damping_ratio`、`admittance_inner_kp_pos/rot` 及滤波/死区/限幅等），提供轻快/标准/沉稳预设，实时生效。
-- **虚拟弹簧刚度与作用点**：实时设置 6 轴 `kp`（支持三轴各向同性联动或单轴独立）与 `tool_offset`（`link6` 系 mm）。
+- **虚拟弹簧刚度与作用点**：实时设置 6 轴 `kp` 与 `tool_offset`（`link6` 系 mm）。“位置同步”和“角度同步”分别控制各行三轴的输入联动，默认均勾选。“末端系刚度与微调”默认不勾选，勾选后刚度轴跟随实测末端。切换复选框本身不下发指令，点击更新弹簧、选择预设或发送目标时一并提交。
+- **微调坐标系**：未勾选时沿基座轴在上次目标上累加，首次无目标时从实测位姿开始。勾选后，每次点击从实测 TCP 位姿出发，按夹爪系 `gripper`（**+X 左、+Y 上、+Z 前**）平移或绕 TCP 旋转。相对 `link6`，X、Y 和 Roll、Pitch 方向反转，Z 和 Yaw 不变。Dashboard 只换算一次，输入框和 ROS 消息始终是 `base_link` 绝对目标，50 Hz 重发不累加步长。`tool_offset` 仍按 `link6` 填写。
 - **目标位置施加与微调**：支持锁定当前位姿、输入 `base_link` 绝对 `[X, Y, Z, Roll, Pitch, Yaw]` 目标、相对步进微调（`±5/10/20/50 mm` 与 `±2/5/15°`），以 50 Hz 发送 `command/cartesian_mit`；点击“停止发送”立即回退为零力重力+摩擦补偿。同时提供使能/失能、切 MIT、PaXini 负载清零（`tare` / `clear_tare`）与夹爪快控。
-- **实时可视化**：XY/XZ/YZ 平面轨迹图（实际末端 vs 虚拟参考 `p_ref` vs 目标点）以及跟踪误差与三轴外力时序曲线。
+- **实时可视化**：XY/XZ/YZ 平面轨迹图（实际末端 vs 虚拟参考 `p_ref` vs 目标点）以及跟踪误差与三轴外力时序曲线。外力和力矩在导纳实际运行时显示基座系 TCP 反馈；待机时即使导纳开关开启，也显示传感器输入及其坐标系。缺测或坐标系切换时外力曲线断开，不补零。
 
 ---
 

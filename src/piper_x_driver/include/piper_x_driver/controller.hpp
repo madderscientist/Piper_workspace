@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <deque>
 #include <functional>
 #include <optional>
 #include <string>
@@ -186,9 +185,14 @@ public:
   RateMeter ros_cmd_rate;
 
 private:
+  struct CartesianStiction {
+    Vec6 spring_tau;
+    Vec6 motion_error;
+  };
+
   void reset_dynamics_state(bool clear_compensation);
   Vec6 resolve_kd(const Vec6 & kp_in, const Vec6 & kd_in) const;
-  std::pair<Vec6, Vec6> resolve_command_gains(const MitTarget & cmd) const;
+  void reset_compensation_scales();
   std::pair<Vec6, Vec6> resolve_adaptive_gains(
     const Vec6 & base_kp, const Vec6 & base_kd, const Vec6 & position_errors) const;
   Vec6 update_acceleration(const Feedback & sample, const MitTarget & command, double now);
@@ -196,20 +200,16 @@ private:
   MitTarget gravity_command(const Feedback & sample) const;
   MitTarget compute_cartesian_mit(
     const CartesianMitTarget & cart, const Feedback & sample,
-    Vec6 & spring_tau);
+    CartesianStiction & stiction);
   void update_wrench_estimate(
     const MitTarget & command,
-    const Feedback & sample,
-    const Vec6 & resolved_kp,
-    const Vec6 & resolved_kd,
+    const Vec6 & q_meas,
     const Vec6 & velocity,
-    const std::optional<Vec6> & raw_gravity,
-    const std::optional<Vec6> & applied_gravity,
-    const std::optional<Vec6> & raw_friction,
-    const std::optional<Vec6> & applied_friction);
+    const Vec6 & raw_gravity,
+    const Vec6 * raw_friction);
   void send_mit(
     const MitTarget & command, const Feedback & sample,
-    bool compute_wrench = true, const Vec6 & spring_tau = {});
+    bool compute_wrench = true, const CartesianStiction & stiction = {});
   void apply_gripper(double width_cmd, double effort_cmd, const Feedback & sample, bool explicit_cmd);
 
   ArmBackend & arm_;

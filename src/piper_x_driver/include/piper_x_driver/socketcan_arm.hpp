@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -69,6 +70,8 @@ public:
 
 private:
   void open_and_configure_socket();
+  Feedback snapshot_locked();
+  std::optional<Feedback> wait_for_fresh_feedback(std::chrono::milliseconds timeout);
   void rx_loop();
   void grip_interp_loop();
   void parse_frame(uint32_t can_id, uint8_t dlc, const uint8_t * data, double rx_stamp);
@@ -76,7 +79,7 @@ private:
   void send_frames_batch(const RawCanFrame * frames, size_t count);
   void write_power_once(bool enabled);
   void disable_gripper();
-  void set_motion_mode_code(const std::string & motion_mode);
+  void send_grip(double width, double effort);
   void write_mode_impl(const std::string & name);
   void disconnect_internal() noexcept;
 
@@ -140,7 +143,6 @@ private:
   // Mode / MIT / TX state
   std::mutex tx_mu_;
   std::mutex mode_tx_mu_;
-  uint8_t cached_move_mode_{0};
   uint8_t cached_speed_percent_{50};
   uint8_t cached_mit_mode_{0};
   RawCanFrame last_0x151_{};

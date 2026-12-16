@@ -181,7 +181,8 @@ double JointFrictionModel::torque(
   std::optional<double> velocity_eps,
   bool active_impedance,
   double cogging_scale,
-  double friction_scale) const noexcept
+  double friction_scale,
+  double motion_error) const noexcept
 {
   const auto [mod_raw, cog_raw] = mod_and_cogging(theta);
   const double eps_e = error_eps.value_or(error_epsilon);
@@ -193,12 +194,18 @@ double JointFrictionModel::torque(
   if (eps_v > 0.0) {
     drive += target_velocity / eps_v;
   }
+  double intent = std::tanh(drive);
+  if (active_impedance && eps_e > 0.0 && motion_error != 0.0) {
+    const double motion = std::tanh(motion_error / eps_e);
+    // 同向取强，反向抵消；两路共用一次静摩擦幅值。
+    intent = std::max({0.0, intent, motion}) + std::min({0.0, intent, motion});
+  }
   double stiction = 0.0;
-  if (drive != 0.0) {
+  if (intent != 0.0) {
     const double floor_val = (static_friction > 0.0) ? static_friction : std::max(fs, fc);
     const double magnitude = std::max(
       0.0, load_ratio * std::abs(gravity_torque) + floor_val + mod_raw);
-    stiction = magnitude * std::tanh(drive);
+    stiction = magnitude * intent;
   }
   const double s = std::abs(velocity);
   if (s == 0.0) {
@@ -372,7 +379,8 @@ Vec6 ArmFrictionModel::torques(
   std::optional<double> velocity_epsilon,
   const std::array<bool, 6> & active_impedances,
   double cogging_scale,
-  double friction_scale) const
+  double friction_scale,
+  const Vec6 & motion_errors) const
 {
   Vec6 out{};
   for (int i = 0; i < 6; ++i) {
@@ -384,7 +392,7 @@ Vec6 ArmFrictionModel::torques(
       position_errors[i], target_velocities[i],
       gravity_torques[i], static_frictions[i],
       error_epsilon, velocity_epsilon,
-      active_impedances[i], cogging_scale, friction_scale);
+      active_impedances[i], cogging_scale, friction_scale, motion_errors[i]);
   }
   return out;
 }

@@ -74,19 +74,16 @@ SocketCanArm::SocketCanArm(const std::string & channel)
   try {
     open_and_configure_socket();
     rx_thread_ = std::thread(&SocketCanArm::rx_loop, this);
+    grip_thread_ = std::thread(&SocketCanArm::grip_interp_loop, this);
 
     // Exit native Leader mode if left from a previous session so 200Hz CAN push resumes.
     send_frame(encode_leader_follower_config(0xFC));
 
     // Wait for receive stream to become active (up to 2.0 s).
-    const double stream_deadline = mono_now() + 2.0;
     {
       std::unique_lock<std::mutex> lock(rx_mu_);
-      while (rx_frame_counter_ == 0) {
-        if (mono_now() >= stream_deadline) {
-          throw std::runtime_error(channel_ + ": CAN receive stream did not become ready");
-        }
-        rx_cv_.wait_for(lock, std::chrono::milliseconds(20));
+      if (!rx_cv_.wait_for(lock, std::chrono::seconds(2), [this] { return rx_frame_counter_ != 0; })) {
+        throw std::runtime_error(channel_ + ": CAN receive stream did not become ready");
       }
     }
 
@@ -125,20 +122,11 @@ SocketCanArm::SocketCanArm(const std::string & channel)
     }
 
     // Wait up to 1.5 s for complete fresh feedback; exit residual drag-recording if teach_status == 1.
-    const double wait_until = mono_now() + 1.5;
-    while (mono_now() < wait_until) {
-      const Feedback sample = snapshot();
-      if (sample.status.has_value() && sample.position.has_value() && fresh(sample.age)) {
-        if (sample.status->teach_status == 1) {
-          send_frame(encode_motion_ctrl(0, 0, 2));
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto sample = wait_for_fresh_feedback(std::chrono::milliseconds(1500));
+    if (sample && sample->status->teach_status == 1) {
+      send_frame(encode_motion_ctrl(0, 0, 2));
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-
-    grip_thread_ = std::thread(&SocketCanArm::grip_interp_loop, this);
   } catch (...) {
     disconnect_internal();
     throw;
@@ -296,7 +284,9 @@ void SocketCanArm::rx_loop() {
           }
         }
         const uint32_t cid = cf.can_id & CAN_SFF_MASK;
-        if (cid == 0x4AF || cid == 0x476) {
+        if (cid == 0x4AF || cid == 0x476 || cid == 0x2A1 ||
+            (cid >= 0x2A5 && cid <= 0x2A8) || (cid >= 0x261 && cid <= 0x266))
+        {
           wake_waiters = true;
         }
         parse_frame(cid, cf.can_dlc, cf.data, stamp);
@@ -457,9 +447,22 @@ void SocketCanArm::parse_frame(
 }
 
 Feedback SocketCanArm::snapshot() {
-  const bool drag_active = in_drag_mode_.load(std::memory_order_relaxed);
-
   std::lock_guard<std::mutex> lock(rx_mu_);
+  return snapshot_locked();
+}
+
+std::optional<Feedback> SocketCanArm::wait_for_fresh_feedback(std::chrono::milliseconds timeout) {
+  std::unique_lock<std::mutex> lock(rx_mu_);
+  Feedback sample;
+  const bool ready = rx_cv_.wait_for(lock, timeout, [&] {
+    sample = snapshot_locked();
+    return sample.status && sample.position && fresh(sample.age);
+  });
+  return ready ? std::optional<Feedback>(sample) : std::nullopt;
+}
+
+Feedback SocketCanArm::snapshot_locked() {
+  const bool drag_active = in_drag_mode_.load(std::memory_order_relaxed);
   // Sample CLOCK_REALTIME *after* acquiring rx_mu_ so frames committed just before
   // rx_mu_ was released never appear in the future; clamp small kernel/NTP skew (<0) to 0.
   const double now = wall_now();
@@ -714,32 +717,18 @@ void SocketCanArm::write_power_once(bool enabled) {
 
 void SocketCanArm::power(bool enabled, double /*width*/) {
   leave_drag();
-  write_power_once(enabled);
-  const double deadline = mono_now() + 1.5;
-  double next_retry = mono_now() + 0.12;
-  while (true) {
-    const Feedback s = snapshot();
-    bool done = false;
-    if (enabled) {
-      done = s.enabled[0] && s.enabled[1] && s.enabled[2] &&
-             s.enabled[3] && s.enabled[4] && s.enabled[5];
-    } else {
-      done = !(s.enabled[0] || s.enabled[1] || s.enabled[2] ||
-               s.enabled[3] || s.enabled[4] || s.enabled[5] || s.enabled[6]);
-    }
-    if (done) {
+  using Clock = std::chrono::steady_clock;
+  const auto deadline = Clock::now() + std::chrono::milliseconds(1500);
+  do {
+    write_power_once(enabled);
+    const auto retry = std::min(deadline, Clock::now() + std::chrono::milliseconds(120));
+    std::unique_lock<std::mutex> lock(rx_mu_);
+    if (rx_cv_.wait_until(lock, retry, [this, enabled] {
+      return snapshot_locked().power_matches(enabled);
+    })) {
       break;
     }
-    const double now = mono_now();
-    if (now >= deadline) {
-      break;
-    }
-    if (now >= next_retry) {
-      write_power_once(enabled);
-      next_retry = now + 0.12;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
+  } while (Clock::now() < deadline);
   powered_.store(enabled, std::memory_order_relaxed);
   if (!enabled) {
     std::lock_guard<std::mutex> tlock(tx_mu_);
@@ -766,32 +755,7 @@ void SocketCanArm::leave_drag() {
     current_mode_ = "standby";
     in_drag_mode_.store(false, std::memory_order_relaxed);
   }
-  const double deadline = mono_now() + 1.0;
-  while (!fresh(snapshot().age)) {
-    if (mono_now() >= deadline) {
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-}
-
-void SocketCanArm::set_motion_mode_code(const std::string & motion_mode) {
-  if (motion_mode == "p") {
-    cached_move_mode_ = 0;
-    cached_mit_mode_ = 0x00;
-  } else if (motion_mode == "j") {
-    cached_move_mode_ = 1;
-    cached_mit_mode_ = 0x00;
-  } else if (motion_mode == "l") {
-    cached_move_mode_ = 2;
-    cached_mit_mode_ = 0x00;
-  } else if (motion_mode == "mit") {
-    cached_move_mode_ = 6;
-    cached_mit_mode_ = 0xAD;
-  } else {
-    throw std::invalid_argument("Unsupported motion mode: " + motion_mode);
-  }
-  send_frame(encode_mode_ctrl(1, cached_move_mode_, cached_speed_percent_, cached_mit_mode_));
+  wait_for_fresh_feedback(std::chrono::seconds(1));
 }
 
 void SocketCanArm::write_mode_impl(const std::string & name) {
@@ -825,13 +789,17 @@ void SocketCanArm::write_mode_impl(const std::string & name) {
   } else if (name == "standby") {
     send_frame(encode_mode_ctrl(0, 0, 50, 0));
   } else {
-    std::string code;
-    if (name == "joint") code = "j";
-    else if (name == "point") code = "p";
-    else if (name == "linear") code = "l";
-    else if (name == "mit") code = "mit";
+    uint8_t code;
+    if (name == "point") code = 0;
+    else if (name == "joint") code = 1;
+    else if (name == "linear") code = 2;
+    else if (name == "mit") code = 6;
     else throw std::invalid_argument("Unknown mode: " + name);
-    set_motion_mode_code(code);
+    const auto send_mode = [&] {
+      cached_mit_mode_ = (code == 6) ? 0xAD : 0;
+      send_frame(encode_mode_ctrl(1, code, cached_speed_percent_, cached_mit_mode_));
+    };
+    send_mode();
     if (current_mode_ == "mit" && name != "mit") {
       tlock.unlock();
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -840,7 +808,7 @@ void SocketCanArm::write_mode_impl(const std::string & name) {
         std::lock_guard<std::mutex> mlock(mode_tx_mu_);
         last_0x151_tx_mono_ = -1.0;
       }
-      set_motion_mode_code(code);
+      send_mode();
     }
   }
 }
@@ -859,7 +827,6 @@ void SocketCanArm::joints(const Vec6 & position, uint8_t speed_percent) {
   std::lock_guard<std::mutex> tlock(tx_mu_);
   const auto frames = encode_joint_move_batch(position, speed_percent, cached_mit_mode_);
   cached_speed_percent_ = speed_percent;
-  cached_move_mode_ = 1;
   cached_mit_mode_ = 0x00;
   send_frames_batch(frames.data(), frames.size());
 }
@@ -875,7 +842,6 @@ void SocketCanArm::cartesian(
   const auto frames = encode_cartesian_move_batch(
     pose, speed_percent, linear, cached_mit_mode_);
   cached_speed_percent_ = speed_percent;
-  cached_move_mode_ = linear ? 2 : 0;
   cached_mit_mode_ = 0x00;
   send_frames_batch(frames.data(), frames.size());
 }
@@ -901,6 +867,13 @@ void SocketCanArm::retain_mit() {
     throw std::runtime_error("No transmitted MIT output available to retain");
   }
   send_frames_batch(mit_output_->data(), mit_output_->size());
+}
+
+void SocketCanArm::send_grip(double width, double effort) {
+  const int32_t value_um = static_cast<int32_t>(std::lrint(width * 1e6));
+  const uint16_t force_mn = static_cast<uint16_t>(
+    std::clamp<long>(std::lrint(effort * 1e3), 0, 65535));
+  send_frame(encode_gripper_ctrl(value_um, force_mn, 1, 0));
 }
 
 void SocketCanArm::grip_interp_loop() {
@@ -931,11 +904,8 @@ void SocketCanArm::grip_interp_loop() {
     if (alpha >= 1.0) {
       grip_interp_active_ = false;
     }
-    const int32_t value_um = static_cast<int32_t>(std::lrint(w_sub * 1e6));
-    const uint16_t force_mn = static_cast<uint16_t>(
-      std::clamp<long>(std::lrint(grip_target_effort_ * 1e3), 0, 65535));
     try {
-      send_frame(encode_gripper_ctrl(value_um, force_mn, 1, 0));
+      send_grip(w_sub, grip_target_effort_);
     } catch (...) {
     }
   }
@@ -956,12 +926,6 @@ void SocketCanArm::grip(double width, double effort, bool interpolate) {
     }
   }
   std::lock_guard<std::mutex> lock(grip_mu_);
-  const auto send_grip = [this](double w, double eff) {
-    const int32_t value_um = static_cast<int32_t>(std::lrint(w * 1e6));
-    const uint16_t force_mn = static_cast<uint16_t>(
-      std::clamp<long>(std::lrint(eff * 1e3), 0, 65535));
-    send_frame(encode_gripper_ctrl(value_um, force_mn, 1, 0));
-  };
   if (!interpolate) {
     grip_interp_active_ = false;
     grip_cmd_pos_.reset();

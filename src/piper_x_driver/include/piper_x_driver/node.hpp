@@ -5,7 +5,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <thread>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
@@ -55,7 +54,7 @@ public:
     return !fleet_->arms.empty() && arm_config_.id == fleet_->arms.front().id;
   }
   bool has_pending_async() const noexcept {
-    return power_request_.has_value() || calibration_active_;
+    return pending_power_ || pending_calibration_;
   }
   const ArmConfig & arm_config() const noexcept { return arm_config_; }
   Controller & controller() noexcept { return *control_; }
@@ -67,7 +66,6 @@ private:
   using ConfigureArmSrv = piper_x_interfaces::srv::ConfigureArm;
   using CalibrateEffectorSrv = piper_x_interfaces::srv::CalibrateEffector;
 
-  bool wrench_estimation_enabled() const;
   bool wrench_estimate_available() const;
   bool sync_wrench_estimation();
   rcl_interfaces::msg::SetParametersResult on_parameters_set(
@@ -79,10 +77,13 @@ private:
   void publish_control_state(const Feedback * sample = nullptr);
 
   Feedback calibration_feedback(std::optional<Feedback> sample = std::nullopt);
+  std::optional<std::string> calibration_control_block_reason() const;
   std::optional<std::string> calibration_block_reason(
     std::optional<Feedback> sample = std::nullopt);
 
   void on_teaching(const std_msgs::msg::Bool::SharedPtr msg);
+  template<typename Command>
+  void run_command(Command command);
   void on_joints_cmd(const piper_x_interfaces::msg::JointCommand::SharedPtr msg);
   void on_cartesian_cmd(const piper_x_interfaces::msg::CartesianCommand::SharedPtr msg);
   void on_mit_cmd(const piper_x_interfaces::msg::MitCommand::SharedPtr msg);
@@ -128,10 +129,8 @@ private:
     std::shared_ptr<rmw_request_id_t> header;
     bool enabled{false};
     double started{0.0};
-    uint64_t serial{0};
     rclcpp::TimerBase::SharedPtr timer;
   };
-  std::optional<bool> power_request_;
   uint64_t power_serial_{0};
   std::optional<PendingPower> pending_power_;
 
@@ -142,9 +141,7 @@ private:
     std::optional<double> confirm_after;
     rclcpp::TimerBase::SharedPtr timer;
   };
-  bool calibration_active_{false};
   std::optional<PendingCalibration> pending_calibration_;
-  std::thread calibration_thread_;
 
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joints_pub_;
   rclcpp::Publisher<piper_x_interfaces::msg::ArmStatus>::SharedPtr status_pub_;

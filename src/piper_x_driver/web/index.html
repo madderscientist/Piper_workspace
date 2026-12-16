@@ -125,11 +125,11 @@
         <div class="card-head">
           <div>
             <h2>2. 虚拟弹簧刚度 (kp) 与作用点</h2>
-            <p class="hint">发送给 <code>command/cartesian_mit</code>；跟踪运行中修改可实时生效</p>
+            <p class="hint">勾选后刚度轴跟随末端，微调从实测 TCP 位姿出发，沿末端轴平移或旋转。绝对目标仍用基座系。</p>
           </div>
           <label class="switch-label">
-            <input type="checkbox" id="kp-isotropic" checked>
-            <span>三轴各向同性联动</span>
+            <input type="checkbox" id="use-tool-frame" disabled>
+            <span>末端系刚度与微调</span>
           </label>
         </div>
 
@@ -145,9 +145,11 @@
           <label><span>Kx (N/m)</span><input type="number" id="kp-0" min="0" step="10" value="400"></label>
           <label><span>Ky (N/m)</span><input type="number" id="kp-1" min="0" step="10" value="400"></label>
           <label><span>Kz (N/m)</span><input type="number" id="kp-2" min="0" step="10" value="400"></label>
+          <label class="switch-label"><input type="checkbox" id="kp-sync-pos" checked>位置同步</label>
           <label><span>Krx (Nm/rad)</span><input type="number" id="kp-3" min="0" step="1" value="12"></label>
           <label><span>Kry (Nm/rad)</span><input type="number" id="kp-4" min="0" step="1" value="12"></label>
           <label><span>Krz (Nm/rad)</span><input type="number" id="kp-5" min="0" step="1" value="12"></label>
+          <label class="switch-label"><input type="checkbox" id="kp-sync-rot" checked>角度同步</label>
         </div>
 
         <div class="sub-label">工具作用点偏移 <code>tool_offset</code>（link6 法兰中心系，单位 mm）</div>
@@ -198,7 +200,7 @@
 
         <div class="jog-box">
           <div class="jog-header">
-            <span class="sub-label" style="margin:0">相对步进微调（点击立即移动目标）</span>
+            <span class="sub-label" style="margin:0">相对步进微调（<span id="jog-frame">基座系 · 从目标位姿</span>）</span>
             <div class="step-select">
               <span>平动步长:</span>
               <button type="button" class="chip" data-pos-step="5">5mm</button>

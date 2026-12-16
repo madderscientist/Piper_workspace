@@ -332,6 +332,27 @@ def test_inverse_kinematics_matrix_rpy_and_calibrated_offsets():
     assert gm.forward_kinematics(q_cal, tool_offset_m=tool_off) == pytest.approx(T_cal, abs=1e-4)
 
 
+def test_driver_web_force_history_tracks_integrator_state(fleet_path):
+    from piper_x_driver.web import DriverWebCore
+
+    core = DriverWebCore(FleetConfig(fleet_path))
+    adm = dict(enabled=True, wrench_fresh=True, wrench_frame='link6',
+               raw_wrench=[-0.6, -3.3, 1.5, 0.05, -0.06, 0.07])
+
+    def sample(t, active, initialized, force, fresh=True):
+        control = dict(cartesian_mit_active=active, admittance=dict(
+            adm, initialized=initialized, ext_force=force, wrench_fresh=fresh))
+        core.update_control_state('arm_4', control, now=t)
+        core.update_joints('arm_4', [0.] * 6, now=t)
+        point = core.snapshot('arm_4', now=t)['arm']['history'][-1]
+        return point['f_frame'], point['f_n']
+
+    assert sample(1., False, False, [0., 0., 0.]) == ('link6', [-0.6, -3.3, 1.5])
+    assert sample(2., True, False, [0., 0., 0.]) == ('link6', [-0.6, -3.3, 1.5])
+    assert sample(3., True, True, [3.5, 0.4, -1.]) == ('base_link', [3.5, 0.4, -1.])
+    assert sample(4., True, True, [0., 0., 0.], fresh=False) == (None, None)
+
+
 def test_builtin_driver_web_core_and_http_api(fleet_path):
     import json
     import threading
@@ -365,7 +386,7 @@ def test_builtin_driver_web_core_and_http_api(fleet_path):
             return True, f'Updated {len(updates)}'
 
         def publish_target(self, arm_id, cmd):
-            published_targets.append((arm_id, cmd.position, cmd.kp))
+            published_targets.append((arm_id, cmd))
 
         def set_enable(self, arm_id, enabled):
             return True, f'{arm_id}:{enabled}'
@@ -435,15 +456,30 @@ def test_builtin_driver_web_core_and_http_api(fleet_path):
             'tool_offset_mm': [0, 0, 220],
         })
         assert st == 200 and locked['active'] is True
+        assert not published_targets[-1][1].use_tool_frame
         st, jogged = post('/api/arm/arm_4/target', {'delta_mm': [20.0, 0.0, 0.0]})
         assert st == 200
         assert jogged['position_mm'][0] == pytest.approx(locked['position_mm'][0] + 20.0, abs=1e-6)
+
+        # Feedback hasn't moved: the tool jog starts at the measured TCP, not the last target.
+        _, updated = post('/api/arm/arm_4/target', {'update_only': True, 'use_tool_frame': True})
+        assert updated['position_mm'] == jogged['position_mm']
+        assert published_targets[-1][1].use_tool_frame
+        _, tool = post('/api/arm/arm_4/target', {'delta_mm': [6, 8, 10], 'delta_rpy_deg': [5, 3, 2]})
+        measured = Rotation.from_euler('xyz', locked['rpy_deg'], degrees=True)
+        assert tool['position_mm'] == pytest.approx(locked['position_mm'] + measured.apply([-6, -8, 10]))
+        expected = measured * Rotation.from_euler('xyz', [-5, -3, 2], degrees=True)
+        assert Rotation.from_euler('xyz', tool['rpy_deg'], degrees=True).as_matrix() == pytest.approx(expected.as_matrix())
         assert len(core.active_commands()) == 1
-        assert len(published_targets) == 2  # immediate publish on lock + jog
+        assert len(published_targets) == 4  # lock + base jog + frame change + tool jog
+        assert core.active_commands()[0][1].use_tool_frame
+        assert core.active_commands()[0][1].position == pytest.approx(tool['position_m'])
 
         with urlopen(f'{base}/api/state?arm=arm_4') as resp:
             snap = json.loads(resp.read().decode('utf-8'))
-        assert snap['arm']['tracking']['norm_mm'] == pytest.approx(20.0, abs=1e-3)
+        assert snap['arm']['tracking']['norm_mm'] == pytest.approx(np.sqrt(200), abs=1e-3)
+        assert snap['arm']['command']['tool_jog_frame'] == 'gripper'
+        assert snap['arm']['command']['use_tool_frame'] is True
         assert snap['arm']['paxini']['fresh'] is True
         assert snap['arm']['paxini']['wrench'] == [1.0, -2.0, 3.0, 0.01, -0.02, 0.03]
 

@@ -298,12 +298,16 @@ ArmConfig FleetConfig::load_arm(
     raw_kd = yaml_vector<6>(raw["kd"], "kd", -100.0, 100.0);
   }
 
-  double sa_val = 2.0;
-  if (raw["s_a"]) {
-    sa_val = bounded(yaml_strict_number(raw["s_a"], "s_a"), "s_a", 0.0, 20.0);
-  }
-
   ArmConfig cfg;
+  const auto read_number = [&](const char * key, double & value, double upper, bool positive = false) {
+    if (const auto field = raw[key]) {
+      value = bounded(yaml_strict_number(field, key), key, 0.0, upper);
+      if (positive && value <= 0.0) {
+        throw std::invalid_argument(std::string(key) + " must be finite and positive");
+      }
+    }
+  };
+  read_number("s_a", cfg.s_a, 20.0);
   cfg.id = yaml_strict_string(raw["id"], "id");
   cfg.name = yaml_strict_string(raw["name"], "name");
   cfg.namespace_str = yaml_strict_string(raw["namespace"], "namespace");
@@ -331,12 +335,8 @@ ArmConfig FleetConfig::load_arm(
     throw std::invalid_argument("Unknown end_effector");
   }
 
-  cfg.gravity_scale = bounded(
-    yaml_strict_number(raw["gravity_scale"], "gravity_scale"), "gravity_scale", 0.0, 1.0);
-  cfg.friction_scale = raw["friction_scale"]
-    ? bounded(
-        yaml_strict_number(raw["friction_scale"], "friction_scale"), "friction_scale", 0.0, 1.0)
-    : 1.0;
+  read_number("gravity_scale", cfg.gravity_scale, 1.0);
+  read_number("friction_scale", cfg.friction_scale, 1.0);
   if (raw["friction_config"] && !raw["friction_config"].IsNull()) {
     cfg.friction_config = trim(yaml_strict_string(raw["friction_config"], "friction_config"));
   }
@@ -373,46 +373,12 @@ ArmConfig FleetConfig::load_arm(
   } else {
     cfg.kd = auto_kd;
   }
-  cfg.s_a = sa_val;
-  cfg.friction_error_epsilon = raw["friction_error_epsilon"]
-    ? bounded(
-        yaml_strict_number(raw["friction_error_epsilon"], "friction_error_epsilon"),
-        "friction_error_epsilon", 0.0, 10.0)
-    : 0.05;
-  cfg.friction_velocity_epsilon = raw["friction_velocity_epsilon"]
-    ? bounded(
-        yaml_strict_number(raw["friction_velocity_epsilon"], "friction_velocity_epsilon"),
-        "friction_velocity_epsilon", 0.0, 100.0)
-    : 0.02;
-  cfg.target_velocity_cutoff_hz = raw["target_velocity_cutoff_hz"]
-    ? bounded(
-        yaml_strict_number(raw["target_velocity_cutoff_hz"], "target_velocity_cutoff_hz"),
-        "target_velocity_cutoff_hz", 0.0, 1000.0)
-    : 5.0;
-  if (cfg.target_velocity_cutoff_hz <= 0.0) {
-    throw std::invalid_argument("target_velocity_cutoff_hz must be finite and positive");
-  }
-  cfg.adaptive_stiffness_b = raw["adaptive_stiffness_b"]
-    ? bounded(
-        yaml_strict_number(raw["adaptive_stiffness_b"], "adaptive_stiffness_b"),
-        "adaptive_stiffness_b", 0.0, 10.0)
-    : 0.08;
-  if (cfg.adaptive_stiffness_b <= 0.0) {
-    throw std::invalid_argument("adaptive_stiffness_b must be finite and positive");
-  }
-  cfg.adaptive_stiffness_power = raw["adaptive_stiffness_power"]
-    ? bounded(
-        yaml_strict_number(raw["adaptive_stiffness_power"], "adaptive_stiffness_power"),
-        "adaptive_stiffness_power", 0.0, 20.0)
-    : 3.0;
-  if (cfg.adaptive_stiffness_power <= 0.0) {
-    throw std::invalid_argument("adaptive_stiffness_power must be finite and positive");
-  }
-  cfg.offset_ramp_s = raw["offset_ramp_s"]
-    ? bounded(
-        yaml_strict_number(raw["offset_ramp_s"], "offset_ramp_s"),
-        "offset_ramp_s", 0.0, 30.0)
-    : 2.0;
+  read_number("friction_error_epsilon", cfg.friction_error_epsilon, 10.0);
+  read_number("friction_velocity_epsilon", cfg.friction_velocity_epsilon, 100.0);
+  read_number("target_velocity_cutoff_hz", cfg.target_velocity_cutoff_hz, 1000.0, true);
+  read_number("adaptive_stiffness_b", cfg.adaptive_stiffness_b, 10.0, true);
+  read_number("adaptive_stiffness_power", cfg.adaptive_stiffness_power, 20.0, true);
+  read_number("offset_ramp_s", cfg.offset_ramp_s, 30.0);
   return cfg;
 }
 

@@ -51,6 +51,7 @@ ADMITTANCE_FLOAT_PARAMS = (
     'admittance_wrench_timeout_s',
 )
 DEFAULT_KP = (400.0, 400.0, 400.0, 12.0, 12.0, 12.0)
+GRIPPER_IN_LINK6 = np.diag([-1.0, -1.0, 1.0])  # +X left, +Y up, +Z forward
 
 
 def web_root_path() -> Path:
@@ -172,6 +173,7 @@ class TargetCommandState:
     quat_wxyz: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
     tool_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
     kp: tuple[float, float, float, float, float, float] = DEFAULT_KP
+    use_tool_frame: bool = False
     has_target: bool = False
     updated_at: float = 0.0
 
@@ -302,14 +304,15 @@ class DriverWebCore:
             st.wrench_at = t
 
     @staticmethod
-    def _seed_from_fk_locked(st: ArmRuntimeState, err_msg: str) -> None:
-        fk_res = st.fk()
+    def _seed_from_fk_locked(st: ArmRuntimeState, cmd: TargetCommandState, err_msg: str) -> np.ndarray:
+        fk_res = st.fk(cmd.tool_offset)
         if fk_res is None:
             raise ValueError(err_msg)
         p_cur, r_cur = fk_res
-        st.cmd.position = (float(p_cur[0]), float(p_cur[1]), float(p_cur[2]))
-        st.cmd.quat_wxyz = rot_to_quat_wxyz(r_cur)
-        st.cmd.has_target = True
+        cmd.position = (float(p_cur[0]), float(p_cur[1]), float(p_cur[2]))
+        cmd.quat_wxyz = rot_to_quat_wxyz(r_cur)
+        cmd.has_target = True
+        return r_cur
 
     def _maybe_record_history_locked(self, st: ArmRuntimeState, now: float) -> None:
         if now - st.last_history_at < HISTORY_PERIOD_S:
@@ -321,8 +324,6 @@ class DriverWebCore:
         cs = self._ensure_control_state_locked(st)
         adm = cs.get('admittance') if isinstance(cs, dict) else None
         p_ref = adm.get('ref_position') if isinstance(adm, dict) else None
-        ext_f = adm.get('ext_force') if isinstance(adm, dict) else None
-        raw_w = adm.get('raw_wrench') if isinstance(adm, dict) else None
         if st.cmd.active and st.cmd.has_target:
             p_tgt = st.cmd.position
             dx = p_tgt[0] - float(p_cur[0])
@@ -333,19 +334,18 @@ class DriverWebCore:
         else:
             err_mm = 0.0
             p_tgt_mm = None
-        if isinstance(adm, dict) and adm.get('wrench_fresh'):
-            if adm.get('enabled') and isinstance(ext_f, list) and len(ext_f) == 3:
-                force_n = [round(float(v), 3) for v in ext_f]
-            elif isinstance(raw_w, list) and len(raw_w) >= 3:
-                force_n = [round(float(v), 3) for v in raw_w[:3]]
-            elif isinstance(ext_f, list) and len(ext_f) == 3:
-                force_n = [round(float(v), 3) for v in ext_f]
-            else:
-                force_n = [0.0, 0.0, 0.0]
-        elif st.wrench is not None and (now - st.wrench_at) <= 0.3:
-            force_n = [round(float(v), 3) for v in st.wrench[:3]]
-        else:
-            force_n = [0.0, 0.0, 0.0]
+        force = frame = None
+        if isinstance(adm, dict) and adm.get('wrench_fresh') and now - st.control_at < 1.5:
+            # The integrator clears ext_force on reset even when the global switch stays on.
+            if adm.get('enabled') and adm.get('initialized') and cs.get('cartesian_mit_active'):
+                force = adm.get('ext_force')
+                frame = 'base_link'
+            if not isinstance(force, list) or len(force) != 3:
+                force = adm.get('raw_wrench')
+                frame = adm.get('wrench_frame') or 'link6'
+        if force is None and st.wrench is not None and now - st.wrench_at <= 0.3:
+            force, frame = st.wrench, st.wrench_frame
+        force_n = [round(float(v), 3) for v in force[:3]] if isinstance(force, list) and len(force) >= 3 else None
         st.history_seq += 1
         st.history.append({
             'seq': st.history_seq,
@@ -355,6 +355,7 @@ class DriverWebCore:
             'p_tgt_mm': p_tgt_mm,
             'err_mm': round(err_mm, 3),
             'f_n': force_n,
+            'f_frame': frame if force_n is not None else None,
         })
         st.last_history_at = now
 
@@ -398,7 +399,10 @@ class DriverWebCore:
     def set_target(self, arm_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             st = self._arm(arm_id)
-            cmd = st.cmd
+            cmd = replace(st.cmd)
+            use_tool_frame = body.get('use_tool_frame', cmd.use_tool_frame)
+            if not isinstance(use_tool_frame, bool):
+                raise ValueError('use_tool_frame must be boolean')
 
             if body.get('tool_offset_m') is not None:
                 cmd.tool_offset = _parse_vec(body['tool_offset_m'], 3, 'tool_offset_m')  # type: ignore[assignment]
@@ -410,10 +414,8 @@ class DriverWebCore:
 
             update_only = bool(body.get('update_only', False))
             if body.get('lock_current', False):
-                self._seed_from_fk_locked(st, 'No fresh joint feedback available to lock current pose')
+                self._seed_from_fk_locked(st, cmd, 'No fresh joint feedback available to lock current pose')
             elif any(k in body for k in ('delta_mm', 'delta_m', 'delta_rpy_deg')):
-                if not cmd.has_target:
-                    self._seed_from_fk_locked(st, 'No fresh joint feedback available for relative jog')
                 dp = (
                     _parse_vec(body['delta_mm'], 3, 'delta_mm', scale=1e-3)
                     if body.get('delta_mm') is not None
@@ -421,10 +423,19 @@ class DriverWebCore:
                     if body.get('delta_m') is not None
                     else (0.0, 0.0, 0.0)
                 )
-                cmd.position = (cmd.position[0] + dp[0], cmd.position[1] + dp[1], cmd.position[2] + dp[2])
-                if body.get('delta_rpy_deg') is not None:
-                    r_next = _rpy_deg_to_rot(body['delta_rpy_deg']) @ quat_wxyz_to_rot(cmd.quat_wxyz)
-                    cmd.quat_wxyz = rot_to_quat_wxyz(r_next)
+                dr = _rpy_deg_to_rot(body['delta_rpy_deg']) if body.get('delta_rpy_deg') is not None else None
+                if use_tool_frame or not cmd.has_target:
+                    rot = self._seed_from_fk_locked(st, cmd, 'No joint feedback available for relative jog')
+                else:
+                    rot = quat_wxyz_to_rot(cmd.quat_wxyz)
+                if use_tool_frame:
+                    dp = GRIPPER_IN_LINK6 @ dp
+                    if dr is not None:
+                        dr = GRIPPER_IN_LINK6 @ dr @ GRIPPER_IN_LINK6.T
+                delta = rot @ dp if use_tool_frame else dp
+                cmd.position = (cmd.position[0] + delta[0], cmd.position[1] + delta[1], cmd.position[2] + delta[2])
+                if dr is not None:
+                    cmd.quat_wxyz = rot_to_quat_wxyz(rot @ dr if use_tool_frame else dr @ rot)
             elif not update_only:
                 if body.get('position_m') is not None:
                     cmd.position = _parse_vec(body['position_m'], 3, 'position')  # type: ignore[assignment]
@@ -441,9 +452,11 @@ class DriverWebCore:
 
             if not update_only:
                 if not cmd.has_target:
-                    self._seed_from_fk_locked(st, 'Specify target position or wait for joint feedback')
+                    self._seed_from_fk_locked(st, cmd, 'Specify target position or wait for joint feedback')
                 cmd.active = bool(body.get('active', True))
+            cmd.use_tool_frame = use_tool_frame
             cmd.updated_at = time.monotonic()
+            st.cmd = cmd
             self._any_active = any(a.cmd.active and a.cmd.has_target for a in self.arms.values())
             cmd_to_send = replace(cmd) if (cmd.active and cmd.has_target) else None
             result = {
@@ -452,6 +465,7 @@ class DriverWebCore:
                 **_pose_dict(cmd.position, quat_wxyz_to_rot(cmd.quat_wxyz)),
                 'tool_offset_m': list(cmd.tool_offset),
                 'kp': list(cmd.kp),
+                'use_tool_frame': cmd.use_tool_frame,
             }
 
         if cmd_to_send is not None and self.backend is not None and hasattr(self.backend, 'publish_target'):
@@ -554,6 +568,8 @@ class DriverWebCore:
                     'tool_offset_m': list(st.cmd.tool_offset),
                     'tool_offset_mm': [v * 1e3 for v in st.cmd.tool_offset],
                     'kp': list(st.cmd.kp),
+                    'use_tool_frame': st.cmd.use_tool_frame,
+                    'tool_jog_frame': 'gripper',
                     'target_pose': target_pose,
                 },
                 'tracking': tracking,
@@ -694,13 +710,17 @@ def create_ros_bridge(fleet: FleetConfig, core: DriverWebCore) -> Any:
             self._core.update_joints(arm_id, msg.position, msg.velocity, msg.effort, now=now)
 
         def publish_target(self, arm_id: str, cmd: TargetCommandState) -> None:
+            self._publish_cartesian(arm_id, cmd)
+            self._wake_evt.set()
+
+        def _publish_cartesian(self, arm_id: str, cmd: TargetCommandState) -> None:
             msg = CartesianMitCommand()
             msg.position = list(cmd.position)
             msg.quat_wxyz = list(cmd.quat_wxyz)
             msg.tool_offset = list(cmd.tool_offset)
             msg.kp = list(cmd.kp)
+            msg.use_tool_frame = cmd.use_tool_frame
             self._cart_pubs[arm_id].publish(msg)
-            self._wake_evt.set()
 
         def _command_loop(self) -> None:
             period = 1.0 / COMMAND_HZ
@@ -713,12 +733,7 @@ def create_ros_bridge(fleet: FleetConfig, core: DriverWebCore) -> Any:
                 for arm_id, cmd in self._core.active_commands():
                     if self._stop_evt.is_set():
                         return
-                    msg = CartesianMitCommand()
-                    msg.position = list(cmd.position)
-                    msg.quat_wxyz = list(cmd.quat_wxyz)
-                    msg.tool_offset = list(cmd.tool_offset)
-                    msg.kp = list(cmd.kp)
-                    self._cart_pubs[arm_id].publish(msg)
+                    self._publish_cartesian(arm_id, cmd)
                 remaining = period - (time.monotonic() - t0)
                 if remaining > 0.0:
                     self._stop_evt.wait(timeout=remaining)

@@ -72,7 +72,8 @@ struct JointFrictionModel {
     std::optional<double> velocity_eps = std::nullopt,
     bool active_impedance = true,
     double cogging_scale = 1.0,
-    double friction_scale = 1.0) const noexcept;
+    double friction_scale = 1.0,
+    double motion_error = 0.0) const noexcept;
 };
 
 struct GripperFrictionModel {
@@ -134,7 +135,8 @@ struct ArmFrictionModel {
     std::optional<double> velocity_epsilon = std::nullopt,
     const std::array<bool, 6> & active_impedances = {{true, true, true, true, true, true}},
     double cogging_scale = 1.0,
-    double friction_scale = 1.0) const;
+    double friction_scale = 1.0,
+    const Vec6 & motion_errors = {}) const;
 };
 
 ArmFrictionModel load_friction_model(const std::string & path);

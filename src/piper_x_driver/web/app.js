@@ -95,7 +95,7 @@
 
   for (let i = 0; i < 6; i++) {
     $(`kp-${i}`).addEventListener('input', () => {
-      if ($('kp-isotropic').checked) {
+      if ($(i < 3 ? 'kp-sync-pos' : 'kp-sync-rot').checked) {
         const val = $(`kp-${i}`).value;
         const start = i < 3 ? 0 : 3;
         for (let j = start; j < start + 3; j++) {
@@ -222,8 +222,22 @@
     updateDerivedPreview();
   }
 
+  function updateJogFrame() {
+    const toolFrame = $('use-tool-frame');
+    const axes = toolFrame.dataset.jogFrame === 'gripper' ? '夹爪系 · +X 左、+Y 上、+Z 前' : 'link6 法兰系';
+    $('jog-frame').textContent = toolFrame.checked ? `${axes} · 从实测位姿` : '基座系 · 从目标位姿';
+  }
+
+  $('use-tool-frame').addEventListener('change', updateJogFrame);
+
   function populateSpringFromCmd(cmd) {
     if (!cmd) return;
+    const toolFrame = $('use-tool-frame');
+    toolFrame.dataset.jogFrame = cmd.tool_jog_frame || 'link6';
+    toolFrame.disabled = typeof cmd.use_tool_frame !== 'boolean';
+    toolFrame.checked = cmd.use_tool_frame === true;
+    updateJogFrame();
+    toolFrame.parentElement.title = toolFrame.disabled ? '请先重新构建并重启驱动与 Web 服务' : '';
     if (Array.isArray(cmd.kp) && cmd.kp.length === 6) {
       for (let i = 0; i < 6; i++) setVal(`kp-${i}`, cmd.kp[i], 2);
     }
@@ -243,6 +257,7 @@
     return {
       kp: [0, 1, 2, 3, 4, 5].map((i) => num(`kp-${i}`)),
       tool_offset_mm: [num('off-x'), num('off-y'), num('off-z')],
+      use_tool_frame: $('use-tool-frame').checked,
     };
   }
 
@@ -591,10 +606,7 @@
     let maxF = 5;
     for (const h of hist) {
       if (h.err_mm > maxErr) maxErr = h.err_mm;
-      for (let i = 0; i < 3; i++) {
-        const af = Math.abs(h.f_n[i]);
-        if (af > maxF) maxF = af;
-      }
+      for (const v of h.f_n ?? []) maxF = Math.max(maxF, Math.abs(v));
     }
     maxErr *= 1.15;
     maxF *= 1.15;
@@ -605,25 +617,28 @@
     ctx.beginPath(); ctx.moveTo(padL, midY); ctx.lineTo(padL + pw, midY); ctx.stroke();
     ctx.setLineDash([]);
 
-    const plotLine = (getter, mapY, color, width = 1.5) => {
+    const plotLine = (axis, color) => {
+      const isForce = axis !== null;
       ctx.strokeStyle = color;
-      ctx.lineWidth = width;
+      ctx.lineWidth = isForce ? 1.3 : 2;
       ctx.beginPath();
+      let started = false;
       hist.forEach((h, idx) => {
+        const value = isForce ? h.f_n?.[axis] : h.err_mm;
+        if (!Number.isFinite(value)) { started = false; return; }
         const x = padL + (idx / (hist.length - 1)) * pw;
-        const y = mapY(getter(h));
-        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        const y = isForce ? midY - (value / maxF) * (ph / 2) : padT + ph - (value / maxErr) * ph;
+        if (!started || (isForce && h.f_frame !== hist[idx - 1].f_frame)) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+        started = true;
       });
       ctx.stroke();
     };
 
-    const yErr = (v) => padT + ph - (v / maxErr) * ph;
-    const yForce = (v) => midY - (v / maxF) * (ph / 2);
-
-    plotLine((h) => h.f_n[0], yForce, '#dc2626', 1.3);
-    plotLine((h) => h.f_n[1], yForce, '#16a34a', 1.3);
-    plotLine((h) => h.f_n[2], yForce, '#d97706', 1.3);
-    plotLine((h) => h.err_mm, yErr, '#2563eb', 2.0);
+    plotLine(0, '#dc2626');
+    plotLine(1, '#16a34a');
+    plotLine(2, '#d97706');
+    plotLine(null, '#2563eb');
 
     ctx.fillStyle = '#2563eb';
     ctx.font = '10px monospace';
@@ -730,13 +745,12 @@
     }
 
     let f3 = null, m3 = null, wSrc = '';
-    if (adm?.enabled && adm?.wrench_fresh && Array.isArray(adm.ext_force)) {
+    if (arm.online && cs.cartesian_mit_active && adm?.enabled && adm.initialized && adm.wrench_fresh
+        && adm.ext_force?.length === 3 && adm.ext_torque?.length === 3) {
       f3 = adm.ext_force; m3 = adm.ext_torque; wSrc = '驱动滤波/base';
-    } else if (arm.paxini?.fresh && Array.isArray(arm.paxini.wrench)) {
+    } else if (arm.paxini?.fresh && arm.paxini.wrench?.length === 6) {
       f3 = arm.paxini.wrench.slice(0, 3); m3 = arm.paxini.wrench.slice(3, 6);
       wSrc = arm.paxini.frame_id || 'link6';
-    } else if (adm?.wrench_fresh && Array.isArray(adm.ext_force)) {
-      f3 = adm.ext_force; m3 = adm.ext_torque; wSrc = '驱动滤波/base';
     }
     if (f3 && m3) {
       const fn = Math.hypot(f3[0], f3[1], f3[2]);
@@ -744,7 +758,7 @@
       $('m-force-norm').textContent = `${fn.toFixed(2)} N`;
       $('m-force-xyz').textContent = `[${f3.map((v) => v.toFixed(2)).join(', ')}] (${wSrc})`;
       $('m-torque-norm').textContent = `${mn.toFixed(3)} Nm`;
-      $('m-torque-xyz').textContent = `[${m3.map((v) => v.toFixed(3)).join(', ')}]`;
+      $('m-torque-xyz').textContent = `[${m3.map((v) => v.toFixed(3)).join(', ')}] (${wSrc})`;
     } else {
       $('m-force-norm').textContent = '— N';
       $('m-force-xyz').textContent = '无力传感器数据';
