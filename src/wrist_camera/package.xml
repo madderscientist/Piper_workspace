@@ -3,16 +3,18 @@
 <package format="3">
   <name>wrist_camera</name>
   <version>0.1.0</version>
-  <description>PiPER-X 腕部 IP 相机纯 Python RTSP 取图库、内外参读取、按需网页预览与单臂手眼标定</description>
+  <description>PiPER-X 腕部相机绑定、统一取图、ChArUco 内参与手眼标定</description>
   <maintainer email="dev@example.com">piper_x</maintainer>
   <license>MIT</license>
 
+  <exec_depend>rtsp_camera</exec_depend>
+  <exec_depend>usb_camera</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
-  <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>piper_x_driver</exec_depend>
 

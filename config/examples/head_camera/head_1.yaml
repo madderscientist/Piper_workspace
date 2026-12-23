@@ -1,2 +1,7 @@
+driver: usb_camera
 serial: "000314605112"
+width: 1920
+height: 1080
+fps: 30
+input_format: mjpeg
 calibration: ../calibration/head_1.yaml

@@ -20,6 +20,7 @@ from state_dashboard.dashboard import (
     DEFAULT_NAMESPACES,
     EnableController,
     joint_payload,
+    load_camera_calibrations,
     main,
     normalize_namespaces,
     pose_payload,
@@ -39,6 +40,17 @@ from sensor_msgs.msg import JointState
 @pytest.fixture
 def store():
     return TelemetryStore(list(DEFAULT_NAMESPACES))
+
+
+def test_dashboard_does_not_show_inactive_wrist_calibration(tmp_path):
+    (tmp_path / 'wrist_camera').mkdir()
+    binding = tmp_path / 'wrist_camera/arm_4.yaml'
+    binding.write_text('driver: rtsp_camera\nname: ip\nip: 192.168.1.122\ncalibration: ../ip.calib\n')
+    (tmp_path / 'ip.calib').write_text('extrinsics: {arm: arm_4}\n')
+    assert load_camera_calibrations(binding.parent)['/arm_4']['camera'] == 'ip'
+    binding.rename(binding.with_suffix('.yaml.disabled'))
+    binding.write_text('driver: usb_camera\nname: usb\ndevice: /dev/video0\nwidth: 640\nheight: 480\n')
+    assert '/arm_4' not in load_camera_calibrations(binding.parent)
 
 
 def test_package_entry_point_assets_and_namespaces(capsys):

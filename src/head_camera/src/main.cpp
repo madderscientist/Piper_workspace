@@ -23,14 +23,14 @@ Usage:
   head_camera export --input FILE.mkv [--output DIRECTORY] [--preview]
 
 Camera selection & options:
-  --camera SELECTOR     'all' (serve default: start all connected cameras), alias (e.g. head_1),
-                        12-digit hardware serial, or comma-separated list (e.g. head_1,head_2)
-  --serial SERIAL       Explicit 12-digit Azure Kinect hardware serial number
-  --device INDEX        Device index from 'list' (default: 0)
+  --camera SELECTOR     Name, USB serial, device path, comma-separated list, or 'all' for discovery
+                        Default: only cameras configured in $PIPER_CONFIG_DIR/head_camera
+  --serial SERIAL       Explicit USB serial number
+  --device INDEX        Explicit device index from 'list'
   --video-device PATH   Explicit V4L2 device path (e.g. /dev/video0)
   --depth-mode MODE     OFF (pure RGB via V4L2), WFOV_2X2BINNED, WFOV_UNBINNED,
                         NFOV_UNBINNED or NFOV_2X2BINNED
-  --fps RATE            5, 15 or 30 (default: 30; WFOV_UNBINNED max: 15)
+  --fps RATE            RGB camera rate (depth: 5, 15 or 30; WFOV_UNBINNED max: 15)
   --color MODE          OFF, 720p (1280x720) or 1080p (1920x1080)
   --output DIRECTORY    Parent directory (default: head_camera_data)
 

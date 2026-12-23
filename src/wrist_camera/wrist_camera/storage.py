@@ -13,8 +13,8 @@ import cv2
 import numpy as np
 import yaml
 
-from wrist_camera.board import Detection
-from wrist_camera.rtsp import _scale_intrinsic, load_camera_calibration
+from wrist_camera.camera import load_camera_calibration, scale_intrinsic
+from wrist_camera.calibration.board import Detection
 
 _PNG = [cv2.IMWRITE_PNG_COMPRESSION, 0]
 VERSION = 1
@@ -261,7 +261,7 @@ def find_intrinsic(data: dict, width: int, height: int,
             continue
         for entry in entries:
             if (entry['width'], entry['height']) == source:
-                return _scale_intrinsic(entry, width, height)
+                return scale_intrinsic(entry, width, height)
     return None
 
 

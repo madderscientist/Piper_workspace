@@ -13,15 +13,18 @@
 
 ```mermaid
 graph TD
-    subgraph L3["第 3 层：任务、标定与交互应用层（Python）"]
+    subgraph L3["第 3 层：任务、标定与交互应用层（Python / C++）"]
         UI["state_dashboard / piper_teaching"]
         CAL["piper_gravity / piper_friction"]
+        HEAD["head_camera"]
+        WRIST["wrist_camera"]
         TASK["insert / piperx_cogact_client"]
     end
 
     subgraph L2["第 2 层：传感器驱动层（C++ / Python）"]
         PAX["paxini_driver（C++ 六维力传感器驱动）"]
-        CAM["head_camera（C++） / wrist_camera"]
+        USB["usb_camera（C++ V4L2 / Python 绑定）"]
+        RTSP["rtsp_camera（FFmpeg）"]
     end
 
     subgraph L1["第 1 层：机械臂核心驱动与公共动力学底座"]
@@ -36,7 +39,9 @@ graph TD
     L3 -->|ROS 2 话题与服务 / Python import| DRV
     L3 --> L2
     PAX -->|C++ 链接 piper_x_driver_core / Python import| DRV
-    CAM -->|可选加速 FK| DRV
+    HEAD -->|C++| USB
+    WRIST -->|Python| USB
+    WRIST --> RTSP
     DRV --> IFACE
     DRV -->|直接加载 URDF 关节链与连杆惯量| DESC
     PAX --> IFACE
@@ -46,7 +51,7 @@ graph TD
 - `piper_x_driver`：**全工作空间唯一机械臂 CAN 硬件入口与运动学/动力学真值底座**。在线运行由 4 个独立的原生 C++ `rclcpp` 驱动进程直接通过 Linux SocketCAN 控制 `/arm_1`～`/arm_4`（无 `pyAgxArm` / `python-can` 运行时依赖）；同时导出 C++ 头文件/库与 `pybind11` 加速的 Python 无状态数学配置接口供上层单向调用，详见 [驱动 README](src/piper_x_driver/README.md)。
 - `piper_x_interfaces`：六关节目标必须完整；单位以 m、rad、rad/s、Nm 为主。
 - `paxini_driver`：原生 C++ 六维力传感器驱动（直接链接 `piper_x_driver_core` 计算法兰重力方向完成实时负载重力扣除）及多姿态标定工具。
-- `head_camera` / `wrist_camera`：头部双 RGB 相机 C++ HTTP 流服务与腕部 RTSP 相机/手眼外参工具包。
+- [head_camera](src/head_camera/README.md) 管理头部 RGB 相机、HTTP 服务和内参标定；[wrist_camera](src/wrist_camera/README.md) 按臂选择相机、计算位姿并标定内外参。两者共用 [usb_camera](src/usb_camera/README.md) 的 C++ V4L2 采集核心，腕部还支持 [rtsp_camera](src/rtsp_camera/README.md) 网络相机。
 - `state_dashboard`：纯 ROS Web 客户端（默认 `127.0.0.1:8089`），提供四臂只读遥测总览与单臂全屏操控工作台（3D STL 姿态与实时力矢量、MIT 阻抗零重力/锁定跟踪、J/P/L 控制、力矩拆解与标零诊断），详见 [Dashboard README](src/state_dashboard/README.md)。
 - `piper_teaching`：四臂主从（`master_slave`）与双向耦合（`bilateral`）示教客户端；重力补偿统一由驱动执行，详见 [示教 README](src/piper_teaching/README.md)。
 - `piper_gravity`：关节重力补偿与静摩擦（双向准静态逼近 + 半和/半差解耦）标定客户端与模型库，详见 [重力标定 README](src/piper_gravity/README.md)。
@@ -127,11 +132,12 @@ config/
   README.md                               # 进 git：目录与约定说明
   examples/arms/arm_1.yaml … arm_4.yaml   # 进 git：四臂示范
   examples/paxini_driver/                 # 进 git：PX6D 力传感器示范
-  examples/wrist_camera/                  # 进 git：腕部相机示范
+  examples/wrist_camera/                  # 进 git：腕部相机示例（USB、RTSP）
   examples/head_camera/                   # 进 git：头部相机示范
   examples/env.bash                       # 进 git：env.bash 模板
   arms/arm_2.yaml  arm_4.yaml             # 本机：有几个文件就有几个臂
-  paxini_driver/  wrist_camera/  head_camera/  # 本机外设，一设备一文件
+  paxini_driver/  head_camera/            # 本机外设，一设备一文件
+  wrist_camera/arm_4.yaml                 # 本机腕部相机：驱动、设备参数、安装位置和标定路径
   calibration/                            # 本机所有标定结果平铺存放
   env.bash                                # 本机环境，如 ROS_DOMAIN_ID
 ```
@@ -154,7 +160,7 @@ config/
 
 **① 生成目录骨架**：`source setup_env.bash`（或 `direnv allow`）。首次运行自动创建 `config/arms/`、`config/calibration/` 及外设目录，并从模板复制 `config/env.bash`；已有文件不会被覆盖。
 
-**② 写臂与外设文件**：从 `config/examples/arms/` 复制本机实际连接的臂，如有外设也从 `config/examples/<package>/` 复制到对应目录，按实际情况修改：
+**② 写臂与外设文件**：从 `config/examples/arms/` 复制本机实际连接的臂，如有外设也从 `config/examples/` 复制到对应目录，按实际情况修改：
 
 ```bash
 cp config/examples/arms/arm_2.yaml config/examples/arms/arm_4.yaml config/arms/
@@ -210,7 +216,7 @@ ros2 run piper_friction web --port 8090  # 关节：http://127.0.0.1:8090/  夹�
 
 | 设备 / 功能 | 本机设备与标定 | 包内静态配置 | 标定命令 |
 |---|---|---|---|
-| 腕部相机 | `config/wrist_camera/*.yaml` → `config/calibration/` | [board.yaml](src/wrist_camera/config/board.yaml) | `ros2 run wrist_camera calibrate --arm <臂>`，见 [README](src/wrist_camera/README.md) |
+| 腕部相机 | `config/wrist_camera/arm_N.yaml` → `calibration` | [board.yaml](src/wrist_camera/config/board.yaml) | `ros2 run wrist_camera calibrate --arm <臂>`，见 [README](src/wrist_camera/README.md) |
 | 头部相机 | `config/head_camera/*.yaml` → `config/calibration/` | [head_camera.yaml](src/head_camera/config/head_camera.yaml) | `ros2 run head_camera head_camera calibrate ...`，见 [README](src/head_camera/README.md) |
 | 示教耦合参数 | 启动参数 `pairs` | [bilateral_teaching.yaml](src/piper_teaching/config/bilateral_teaching.yaml) | — |
 | 插孔任务外参 | `src/insert/config/extrinsics.yaml` | — | 见 [README](src/insert/README.md) |

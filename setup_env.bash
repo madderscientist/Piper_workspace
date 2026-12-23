@@ -34,7 +34,7 @@ if [[ -n "${WRIST_CAMERA_INTERFACE:-}" || -n "${WRIST_CAMERA_SOURCE_IP:-}" ]]; t
     if declare -F watch_file >/dev/null; then
         watch_file "${PIPER_CONFIG_DIR}/wrist_camera" "${PIPER_CONFIG_DIR}/wrist_camera/"*.yaml
     fi
-    PYTHONPATH="${_piper_x_root}/src/wrist_camera:${PYTHONPATH:-}" \
-        python -m wrist_camera.routes || printf '腕部相机直连路由未就绪，请检查本机网络配置。\n' >&2
+    PYTHONPATH="${_piper_x_root}/src/rtsp_camera:${PYTHONPATH:-}" \
+        python -m rtsp_camera.routes || printf '腕部相机直连路由未就绪，请检查本机网络配置。\n' >&2
 fi
 unset _piper_x_root

@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "usb_camera/capture.hpp"
+
 #ifndef HEAD_CAMERA_HAS_K4A
 #define HEAD_CAMERA_HAS_K4A 1
 #endif
@@ -34,19 +36,8 @@ using Recording = std::unique_ptr<std::remove_pointer_t<k4a_record_t>, decltype(
 struct CameraSpec
 {
   std::string name;
-  std::string serial;
-  std::string video_device;
+  usb_camera::Config usb;
   fs::path calibration_file;
-};
-
-struct UvcDeviceInfo
-{
-  int number = 0;
-  std::string path;
-  std::string card;
-  std::string serial;
-  std::string bus_info;
-  bool is_kinect = false;
 };
 
 struct Options
@@ -61,6 +52,11 @@ struct Options
   std::string depth_mode = "WFOV_2X2BINNED";
   int fps = 30;
   std::string color = "OFF";
+  bool fps_explicit = false;
+  bool color_explicit = false;
+  int width = 0;
+  int height = 0;
+  std::string input_format = "mjpeg";
   fs::path output = "head_camera_data";
   fs::path input;
   fs::path intrinsic_file;
@@ -83,7 +79,6 @@ fs::path default_camera_dir();
 std::vector<CameraSpec> load_camera_specs(const fs::path & path);
 Options parse_options(const std::vector<std::string> & args);
 std::pair<int, int> color_dimensions(const std::string & color);
-std::vector<UvcDeviceInfo> discover_uvc_devices();
 std::vector<Options> resolve_serve_targets(const Options & options);
 std::string json_string(const std::string & value);
 void write_text(const fs::path & path, const std::string & text);

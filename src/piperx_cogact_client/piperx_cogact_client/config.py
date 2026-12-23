@@ -54,11 +54,11 @@ class CameraConfig:
     id: str
     role: str  # "head" | "wrist_left" | "wrist_right"
     label: str
-    type: str  # "head_http" | "wrist_rtsp" | "http_jpeg"
+    type: str  # "head_http" | "wrist" | "http_jpeg"
     url: str = "http://127.0.0.1:8310"
     camera: str = ""
     device: str = ""
-    stream: str = "stream1"
+    stream: str = ""
     pull_hz: float = 15.0
 
 
@@ -154,8 +154,8 @@ def load_client_config(path: str | Path | None = None, *, calibration_file: str 
 
     cams_raw = raw.get("cameras") or [
         {"id": "head", "role": "head", "label": "头部相机", "type": "head_http", "url": "http://127.0.0.1:8310", "camera": "head_2"},
-        {"id": "wrist_left", "role": "wrist_left", "label": "左腕相机", "type": "wrist_rtsp", "device": "arm_3", "stream": "stream1"},
-        {"id": "wrist_right", "role": "wrist_right", "label": "右腕相机", "type": "wrist_rtsp", "device": "arm_4", "stream": "stream1"},
+        {"id": "wrist_left", "role": "wrist_left", "label": "左腕相机", "type": "wrist", "device": "arm_3"},
+        {"id": "wrist_right", "role": "wrist_right", "label": "右腕相机", "type": "wrist", "device": "arm_4"},
     ]
     cameras = [
         CameraConfig(
@@ -166,7 +166,7 @@ def load_client_config(path: str | Path | None = None, *, calibration_file: str 
             url=str(c.get("url", "http://127.0.0.1:8310")),
             camera=str(c.get("camera", "")),
             device=str(c.get("device", "")),
-            stream=str(c.get("stream", "stream1")),
+            stream=str(c.get("stream", "")),
             pull_hz=float(c.get("pull_hz", 15.0)),
         )
         for c in cams_raw

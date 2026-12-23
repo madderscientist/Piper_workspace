@@ -1,8 +1,8 @@
 import cv2
 import numpy as np
 
-from wrist_camera import intrinsic
-from wrist_camera.board import Detection
+from wrist_camera.calibration import intrinsic
+from wrist_camera.calibration.board import Detection
 from .conftest import front_pose
 
 K = np.array([[820.0, 0, 636.0], [0, 818.0, 358.0], [0, 0, 1.0]])

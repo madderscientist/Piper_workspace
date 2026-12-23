@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>rtsp_camera</name>
+  <version>0.1.0</version>
+  <description>RTSP 相机码流、FFmpeg 输入和直连路由</description>
+  <maintainer email="dev@example.com">piper_x</maintainer>
+  <license>MIT</license>
+  <exec_depend>ffmpeg</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <test_depend>python3-pytest</test_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>

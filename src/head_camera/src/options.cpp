@@ -60,12 +60,14 @@ void set_option(Options & options, const std::string & key, const std::string & 
     options.depth_mode = value;
   } else if (key == "fps") {
     const auto fps = unsigned_value(value, key);
-    if (fps != 5 && fps != 15 && fps != 30) {
-      throw std::invalid_argument("Azure Kinect supports only 5, 15 or 30 fps");
+    if (!fps || fps > std::numeric_limits<int>::max()) {
+      throw std::invalid_argument("invalid camera fps: " + value);
     }
     options.fps = static_cast<int>(fps);
+    options.fps_explicit = true;
   } else if (key == "color") {
     options.color = value;
+    options.color_explicit = true;
   } else if (key == "output") {
     options.output = value;
   } else if (key == "input") {
@@ -121,7 +123,7 @@ void set_option(Options & options, const std::string & key, const std::string & 
   }
 }
 
-void load_config(Options & options, const fs::path & path, bool & color_explicit)
+void load_config(Options & options, const fs::path & path)
 {
   const auto config = YAML::LoadFile(path.string());
   if (!config.IsMap()) {
@@ -138,9 +140,6 @@ void load_config(Options & options, const fs::path & path, bool & color_explicit
         key = "depth-mode";
       } else if (key == "video_device") {
         key = "video-device";
-      }
-      if (key == "color") {
-        color_explicit = true;
       }
       set_option(options, key, item.second.as<std::string>());
     }
@@ -184,20 +183,30 @@ std::vector<CameraSpec> load_camera_specs(const fs::path & path)
   std::sort(files.begin(), files.end());
   std::vector<CameraSpec> specs;
   for (const auto & file : files) {
-    try {
-      const auto node = YAML::LoadFile(file.string());
-      if (!node || !node.IsMap()) continue;
-      CameraSpec spec;
-      spec.name = node["name"] ? node["name"].as<std::string>() : file.stem().string();
-      if (node["serial"]) spec.serial = node["serial"].as<std::string>();
-      if (node["video_device"]) spec.video_device = node["video_device"].as<std::string>();
-      if (node["calibration"]) {
-        spec.calibration_file = fs::weakly_canonical(
-          file.parent_path() / node["calibration"].as<std::string>());
-      }
-      specs.push_back(std::move(spec));
-    } catch (...) {
+    const auto node = YAML::LoadFile(file.string());
+    if (!node.IsMap() || (node["driver"] && node["driver"].as<std::string>() != "usb_camera")) {
+      throw std::invalid_argument("expected a USB head camera config: " + file.string());
     }
+    CameraSpec spec;
+    spec.name = node["name"] ? node["name"].as<std::string>() : file.stem().string();
+    auto & usb = spec.usb;
+    if (node["serial"]) usb.serial = node["serial"].as<std::string>();
+    if (node["device"]) usb.device = node["device"].as<std::string>();
+    else if (node["video_device"]) usb.device = node["video_device"].as<std::string>();
+    if (usb.serial.empty() && usb.device.empty()) {
+      throw std::invalid_argument("missing serial or device: " + file.string());
+    }
+    if (node["width"] || node["height"]) {
+      usb.width = node["width"].as<int>();
+      usb.height = node["height"].as<int>();
+    }
+    if (node["fps"]) usb.fps = node["fps"].as<int>();
+    if (node["input_format"]) usb.input_format = node["input_format"].as<std::string>();
+    if (node["calibration"]) {
+      spec.calibration_file = fs::weakly_canonical(
+        file.parent_path() / node["calibration"].as<std::string>());
+    }
+    specs.push_back(std::move(spec));
   }
   return specs;
 }
@@ -266,20 +275,16 @@ Options parse_options(const std::vector<std::string> & args)
     }
     values.emplace_back(flag.substr(2), args[++i]);
   }
-  bool color_explicit = false;
   options.cameras = load_camera_specs(default_camera_dir());
   for (const auto & value : values) {
     if (value.first == "config") {
-      load_config(options, value.second, color_explicit);
+      load_config(options, value.second);
     }
   }
   for (const auto & value : values) {
     if (value.first == "preview") {
       options.preview = true;
     } else if (value.first != "config") {
-      if (value.first == "color") {
-        color_explicit = true;
-      }
       if (value.first == "device" || value.first == "video-device" || value.first == "serial") {
         options.device_explicit = true;
       }
@@ -301,7 +306,7 @@ Options parse_options(const std::vector<std::string> & args)
     }
   }
   if (options.command == "capture" || options.command == "record" || options.command == "serve") {
-    if (options.fps != 5 && options.fps != 15 && options.fps != 30) {
+    if (options.depth_mode != "OFF" && options.fps != 5 && options.fps != 15 && options.fps != 30) {
       throw std::invalid_argument("Azure Kinect supports only 5, 15 or 30 fps");
     }
     color_dimensions(options.color);
@@ -309,7 +314,7 @@ Options parse_options(const std::vector<std::string> & args)
       if (options.command == "record") {
         throw std::invalid_argument("record requires an active depth mode");
       }
-      if (!color_explicit && options.color == "OFF") {
+      if (!options.color_explicit && options.color == "OFF") {
         options.color = "1080p";
       }
       if (options.color == "OFF") {

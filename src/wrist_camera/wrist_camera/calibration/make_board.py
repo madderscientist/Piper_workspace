@@ -8,8 +8,8 @@ from pathlib import Path
 import cv2
 import yaml
 
-from wrist_camera.board import Board
-from wrist_camera.rtsp import default_board_config_path
+from wrist_camera.calibration import default_board_config_path
+from wrist_camera.calibration.board import Board
 
 MM_PER_INCH = 25.4
 

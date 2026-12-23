@@ -1,22 +1,14 @@
-from wrist_camera.rtsp import (
-    RtspReader,
+from wrist_camera.camera import (
     WristCamera,
     camera_pose_in_base,
-    default_board_config_path,
-    default_cameras_config_path,
     extrinsic_matrix,
-    ffmpeg_command,
-    fit_size,
     get_extrinsic,
     get_intrinsics,
     grab_frame,
     load_camera_calibration,
-    load_cameras_config,
-    probe_size,
-    resolve_arm_camera,
-    resolve_camera_selection,
-    resolve_stream_url,
 )
+from wrist_camera.factory import default_cameras_config_path, load_cameras_config, resolve_arm_camera
+from wrist_camera.interface import Camera
 from wrist_camera.transforms import (
     GRIPPER_BASE_WITHOUT_FLANGE_TOP_Z_M,
     GRIPPER_BASE_WITH_FLANGE_TOP_Z_M,
@@ -27,18 +19,15 @@ from wrist_camera.transforms import (
 )
 
 __all__ = [
+    'Camera',
     'GRIPPER_BASE_WITHOUT_FLANGE_TOP_Z_M',
     'GRIPPER_BASE_WITH_FLANGE_TOP_Z_M',
     'GRIPPER_FLANGE_THICKNESS_M',
     'GRIPPER_WITH_WRENCH_TOP_Z_M',
-    'RtspReader',
     'WristCamera',
     'camera_pose_in_base',
-    'default_board_config_path',
     'default_cameras_config_path',
     'extrinsic_matrix',
-    'ffmpeg_command',
-    'fit_size',
     'get_extrinsic',
     'get_intrinsics',
     'grab_frame',
@@ -46,8 +35,5 @@ __all__ = [
     'load_camera_calibration',
     'load_cameras_config',
     'piper_fk',
-    'probe_size',
     'resolve_arm_camera',
-    'resolve_camera_selection',
-    'resolve_stream_url',
 ]

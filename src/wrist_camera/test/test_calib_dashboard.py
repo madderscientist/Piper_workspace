@@ -11,9 +11,9 @@ import yaml
 from .conftest import front_pose, render
 from piper_x_driver.gravity import forward_kinematics
 from wrist_camera import load_cameras_config, transforms
-from wrist_camera.board import Board
-from wrist_camera.calib import CalibrationApp
-from wrist_camera.sources import (
+from wrist_camera.calibration.board import Board
+from wrist_camera.calibration.calib import CalibrationApp
+from wrist_camera.calibration.sources import (
     CameraSource,
     GRIPPER_BASE_WITHOUT_FLANGE_TOP_Z_M,
     GRIPPER_BASE_WITH_FLANGE_TOP_Z_M,
@@ -53,9 +53,10 @@ def test_config_arm_selection_and_fk_agreement(board_cfg, cameras_cfg):
     arm3, cam3, cfg3 = select_arm_camera(cameras_cfg, 'arm_3')
     assert (arm3, cam3, cfg3['ip']) == ('arm_3', 'camera_arm_3', '192.168.123.97')
     arm4, cam4, cfg4 = select_arm_camera(cameras_cfg, '', 'cam4')
-    assert (arm4, cam4, cfg4['ip']) == ('arm_4', 'camera_arm_4', '192.168.123.98')
+    assert (arm4, cam4, cfg4['driver']) == ('arm_4', 'usb_arm_4', 'usb_camera')
+    assert cfg4['profiles'] == [{'name': 'usb', 'width': 1280, 'height': 720}]
 
-    for bad_arm, bad_cam in [('', ''), ('arm_1', ''), ('arm_3', 'camera_arm_4')]:
+    for bad_arm, bad_cam in [('', ''), ('arm_1', ''), ('arm_3', 'usb_arm_4'), ('', 'camera_arm_4')]:
         with pytest.raises(ValueError):
             select_arm_camera(cameras_cfg, bad_arm, bad_cam)
 
@@ -64,38 +65,34 @@ def test_config_arm_selection_and_fk_agreement(board_cfg, cameras_cfg):
     assert np.allclose(piper_fk(q, tool_offset_z_m=GRIPPER_BASE_WITH_FLANGE_TOP_Z_M), expected, atol=1e-12)
 
 
-def test_camera_source_apply_profile_switches_native_stream(cameras_cfg):
-    _, _, cfg = select_arm_camera(cameras_cfg, 'arm_4')
+def test_camera_source_apply_profile_switches_native_stream(cameras_cfg, monkeypatch):
+    _, name, cfg = select_arm_camera(cameras_cfg, 'arm_3')
     opened = []
 
-    class _FakeReader:
-        def __init__(self, command, width, height, on_frame):
-            opened.append((list(command), width, height))
-            self.width = width
-            self.height = height
-            self._stopped = False
-            on_frame(bytes([7, 8, 9]) * (width * height), width, height)
+    class FakeCamera:
+        def __init__(self, config, *, stream):
+            opened.append(stream)
+            self.profile = next(p for p in config['profiles'] if p['name'] == stream)
 
-        def alive(self):
-            return not self._stopped
+        def grab(self, timeout):
+            time.sleep(0.01)
+            return np.zeros((self.profile['height'], self.profile['width'], 3), np.uint8)
 
-        def frame_age(self):
-            return 0.0
+        def close(self):
+            opened.append('closed')
 
-        def stop(self):
-            self._stopped = True
-
-    src = CameraSource('camera_arm_4', cfg, reader_cls=_FakeReader, poll_period_s=0.05)
+    monkeypatch.setattr('wrist_camera.calibration.sources.open_camera', FakeCamera)
+    src = CameraSource(name, cfg)
     try:
         first = src.wait_frame(0, timeout=1.0)
         assert first is not None and first[1].shape == (480, 720, 3)
-        assert 'rtsp://admin:123456@192.168.123.98/stream1' in opened[0][0]
+        assert opened == ['stream1']
 
         applied = src.apply_profile(1920, 1080, timeout=1.0)
         assert applied == {'width': 1920, 'height': 1080}
         latest = src.latest()
         assert latest is not None and latest[1].shape == (1080, 1920, 3)
-        assert 'rtsp://admin:123456@192.168.123.98/stream0' in opened[-1][0]
+        assert opened == ['stream1', 'closed', 'stream0']
     finally:
         src.close()
 

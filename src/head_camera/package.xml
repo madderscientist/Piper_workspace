@@ -6,6 +6,11 @@
   <maintainer email="maintainer@example.invalid">Workspace maintainer</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <depend>usb_camera</depend>
+  <exec_depend>python3-requests</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
   <!-- Microsoft's SDK packages are installed separately; see README.md. -->
   <depend>libopencv-dev</depend>
   <depend>yaml-cpp</depend>

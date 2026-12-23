@@ -15,7 +15,7 @@ _MAX_BODY = 1 << 20
 _CTYPE = {'.html': 'text/html; charset=utf-8',
           '.js': 'application/javascript; charset=utf-8',
           '.css': 'text/css; charset=utf-8'}
-_LOG = logging.getLogger('wrist_camera.webui')
+_LOG = logging.getLogger(__name__)
 
 
 class _Server(ThreadingHTTPServer):

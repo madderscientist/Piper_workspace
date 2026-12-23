@@ -1,29 +1,32 @@
 # head_camera
 
-**Azure Kinect DK 头部相机** 工具包：通过每台相机出厂烧录的 **12 位唯一硬件序列号（USB Serial Number，作用等同于网卡 MAC 地址）** 固定绑定多台相机，默认以 **V4L2 纯 RGB 硬件直通 MJPG** 模式单进程同时管理一台或多台头部相机，提供低延迟 HTTP 单帧抓拍、实时 MJPEG 视频流与按序列号隔离的 **ChArUco 内参标定**。
+管理一台或多台头部相机，提供 HTTP 抓拍、MJPEG 预览和 ChArUco 内参标定。默认的纯 RGB 模式复用 [usb_camera](../usb_camera/README.md) 的 C++ V4L2 采集核心，直接转发相机输出的 JPEG。Azure Kinect DK 的深度采集和 MKV 录制仍使用可选的 Kinect SDK。
 
-## 1. 硬件序列号绑定与配置
+## 1. 配置头部相机
 
-`/dev/video0`、`/dev/video2` 的编号会随插拔顺序变化，但相机 USB 描述符中的 **12 位硬件序列号（`serial`）** 固定跟定物理相机。本机相机列表放在 `$PIPER_CONFIG_DIR/head_camera/<相机名>.yaml`（每台相机一个文件，不进 git，模板见根目录 `config/examples/head_camera/`），包含 `serial` 与 `calibration` 路径；包内 [config/head_camera.yaml](config/head_camera.yaml) 只保留默认运行参数与 ChArUco 标定板尺寸。
+每台相机一份 `$PIPER_CONFIG_DIR/head_camera/<相机名>.yaml`。复制[模板](../../config/examples/head_camera/head_2.yaml)，填写 `serial`（保留引号和前导零）或 `device`（建议 `/dev/v4l/by-path/…`），按设备能力修改 `width`、`height`、`fps` 和 `input_format`。旧的仅含序列号和标定路径的配置仍默认使用 MJPEG 1080p、30 FPS。
+
+**不传设备参数时只启动已配置的头部相机**。没有配置时提示并退出，不会把腕部设备当作头部设备。把暂时不用的文件改为 `.yaml.disabled` 即可停用。配置的相机离线时按原配置重试，不会换用其他相机。
 
 ## 2. 查询设备、启动全部或只启动指定/新接入相机
 
 ```bash
 source ./setup_env.bash
 
-# 1. 列出所有已连接相机（已绑定相机显示 [head_1]/[head_2]，新插入未绑定相机显示 [new] 及 12 位 serial）
+# 列出 USB 设备，未配置的设备显示 [new]
 ros2 run head_camera head_camera list
 
-# 2. 不传 --camera：默认一次同时启动当前接入的所有头部相机（共用 8310 端口，1080p @ 30fps）
+# 仅启动已配置的头部相机，共用 8310 端口
 ros2 run head_camera head_camera serve
 
-# 3. 传 --camera：只启动指定的那一台（支持别名、12 位硬件序列号或逗号分隔组合）
+# 显式选择名称、USB 序列号或路径，也可用逗号分隔
 ros2 run head_camera head_camera serve --camera head_1
 ros2 run head_camera head_camera serve --camera 000456614112
 
-# 4. 插入新相机后：先用 list 查出 [new] 的 serial，再单独启动这台新相机（若已有 serve 占用 8310 可加 --port 8311）
-ros2 run head_camera head_camera serve --camera <新相机12位serial>
+ros2 run head_camera head_camera serve --video-device /dev/video2 --color 720p --fps 15
 ```
+
+`--color`、`--fps` 覆盖设备配置。显式传 `--camera all` 会枚举并尝试打开所有视频采集设备，可能包括腕部相机。已有服务占用 8310 时可用 `--port 8311`。
 
 远程浏览器通过单端口转发 `ssh -N -L 8310:127.0.0.1:8310 <用户名>@<机器地址>` 打开 `http://127.0.0.1:8310/` 即可同屏查看所有已启动相机的实时画面并分别标定内参。（注意：请避免将两台相机接在同一个外置 USB 2.0 集线器下，以免触发单集线器 USB 2.0 等时带宽上限 `ENOSPC`；分别接入主板不同 USB 口即可双路 `1080p @ 30fps` 同时运行。）
 
@@ -39,35 +42,19 @@ ros2 run head_camera head_camera serve --camera <新相机12位serial>
 | `GET /api/intrinsic?camera=head_1` | **读取该相机内参**：按该相机 12 位序列号返回对应分辨率的 `camera_matrix` 与畸变系数 |
 | `GET /api/status` | 返回 `cameras` 数组（每台相机的 `name`、`serial`、分辨率、在线状态与内参状态） |
 
-### Python 拉取两台相机图片与内参示例
+### Python 取图和内参
 
 ```python
-import cv2
-import numpy as np
-import requests
+from head_camera import HeadCamera
 
-session = requests.Session()  # 复用本机 TCP 长连接，每次拉取 1080p 原图约 1 ms
-BASE = 'http://127.0.0.1:8310'
-
-def grab_head_bgr(camera: str = 'head_1', *, fresh: bool = False) -> np.ndarray:
-    params = {'camera': camera, **({'fresh': '1'} if fresh else {})}
-    resp = session.get(f'{BASE}/frame/color.jpg', params=params, timeout=3.0)
-    resp.raise_for_status()
-    bgr = cv2.imdecode(np.frombuffer(resp.content, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if bgr is None:
-        raise RuntimeError('解码头部相机 JPEG 失败')
-    return bgr
-
-def get_head_intrinsic(camera: str = 'head_1') -> dict:
-    info = session.get(f'{BASE}/api/intrinsic', params={'camera': camera}, timeout=2.0).json()
-    if not info.get('available'):
-        raise RuntimeError(f'相机 {camera} 当前分辨率尚未标定内参')
-    return info
-
-# 按别名或 12 位硬件序列号均可拉取：
-img1 = grab_head_bgr('head_1')                       # 即刻取 head_1 (000314605112)
-img2 = grab_head_bgr('000456614112', fresh=True)     # 等 head_2 停稳后下一帧
+with HeadCamera('head_2') as cam:
+    image = cam.grab()                 # 等待请求后到达的新帧，uint8 BGR
+    jpeg = cam.grab_jpeg(fresh=False)  # 服务端最新 JPEG
+    cached = cam.latest()              # 本地最近一次取到的画面，无有效缓存时返回 None
+    intr = cam.intrinsics()            # 当前尺寸的内参，未标定时返回 None
 ```
+
+客户端复用 HTTP 连接，不会另开设备。可传 `base_url='http://127.0.0.1:8311'` 选择服务地址。只需在当前进程直接采集时，使用 [UsbCamera](../usb_camera/README.md) 并传入对应的 `config_file`，不要同时运行占用该设备的头部服务。
 
 命令行抓图与低延迟视频流播放：
 
@@ -92,18 +79,26 @@ ffplay -fflags nobuffer -flags low_delay 'http://127.0.0.1:8310/stream/color.mjp
 ```bash
 cd <工作空间根目录>
 source ./setup_env.bash
-.venv/bin/python /usr/bin/colcon build --symlink-install --packages-select head_camera
+.venv/bin/python /usr/bin/colcon build --symlink-install --packages-up-to head_camera
+source ./setup_env.bash
 .venv/bin/python /usr/bin/colcon test --packages-select head_camera --event-handlers console_direct+
 .venv/bin/python /usr/bin/colcon test-result --test-result-base build/head_camera --verbose
 ```
 
-若启动时报 `libk4arecord.so.1.4` 或 `libk4a.so.1.4` 找不到，说明已构建程序依赖的 Azure Kinect SDK 库当前不可用。仅使用默认 V4L2 纯 RGB 模式时，可清理旧 SDK 的 CMake 缓存并重新构建：
+### 可选：Azure Kinect 深度采集与 MKV 录制
+
+纯 RGB 采集、预览和内参标定不需要 Kinect SDK。深度和 MKV 功能使用 [Azure Kinect Sensor SDK](https://learn.microsoft.com/en-us/previous-versions/azure/kinect-dk/sensor-sdk-download) 的原生库 `k4a` 和 `k4arecord`，不需要 Python 封装。
+
+工作区内安装（Linux x86_64）：阅读并接受 Microsoft 许可后，将 `libk4a1.4` 和 `libk4a1.4-dev`（均为 1.4.2）两个包中 `usr/` **下的内容**合并到 `.venv/`，保留符号链接。头文件位于 `.venv/include/`，库和 CMake 配置位于 `.venv/lib/x86_64-linux-gnu/`。深度引擎保留在该库目录的 `libk4a1.4/` 子目录，由 `libk4a` 按相对路径加载。
+
+安装、移除 SDK 或重建 `.venv` 后，清除旧的 CMake 检测结果并重新构建。以下检查不需要连接相机：
 
 ```bash
 source ./setup_env.bash
 .venv/bin/python /usr/bin/colcon build --symlink-install --packages-select head_camera --cmake-clean-cache
+source ./setup_env.bash
+ldd install/head_camera/lib/head_camera/head_camera | grep k4a
 ros2 run head_camera head_camera list
-ros2 run head_camera head_camera serve
 ```
 
-未找到 SDK 时，构建会自动使用纯 RGB 分支，保留视频流与内参标定；深度采集和 Kinect 录像功能需要先将 Azure Kinect SDK 安装到持久目录，再重新配置构建。不要将 `k4a_DIR`、`k4arecord_DIR` 指向可能被清理的会话临时目录。
+启用 SDK 后，`ldd` 应显示 `libk4a.so.1.4` 和 `libk4arecord.so.1.4` 的实际路径。没有匹配行表示构建的是纯 RGB 版本；出现 `not found` 表示程序依赖的库已缺失，需恢复 SDK 或重新构建纯 RGB 版本。

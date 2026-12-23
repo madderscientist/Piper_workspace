@@ -1,15 +1,20 @@
-"""Local camera stream pullers (head_camera HTTP + wrist_camera RTSP) and atomic snapshot capture."""
+"""Local camera stream pullers (head_camera HTTP + wrist_camera) and atomic snapshot capture."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
-import json
+from http.client import HTTPException
+import logging
 import threading
 import time
 from typing import Any
-from urllib.parse import urlencode
 import urllib.request
 
+import cv2
+from head_camera import HeadCamera
 import numpy as np
+from wrist_camera import WristCamera
+import yaml
 
 from .calibration import CalibrationManager, invert_se3
 from .cogact_api import CameraInput, matrix_to_pose_xyzw
@@ -38,7 +43,7 @@ class LiveCameraFrame:
             return self.bgr
         if not self.jpeg_bytes:
             raise ValueError(f"Camera {self.cam_id} has no frame data")
-        import cv2
+
         arr = cv2.imdecode(np.frombuffer(self.jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
         if arr is None:
             raise ValueError(f"Failed to decode JPEG for camera {self.cam_id}")
@@ -51,7 +56,6 @@ class LiveCameraFrame:
             return self.jpeg_bytes
         if self.bgr is None:
             raise ValueError(f"Camera {self.cam_id} has no frame data")
-        import cv2
         ok, buf = cv2.imencode(".jpg", self.bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             raise RuntimeError(f"Failed to encode JPEG for camera {self.cam_id}")
@@ -81,6 +85,16 @@ def _reshape_k(raw_k) -> list[list[float]] | None:
     if mat[0, 0] <= 0.0 or mat[1, 1] <= 0.0:
         return None
     return [[float(v) for v in row] for row in mat]
+
+
+def _intrinsics(info: dict | None) -> tuple[list[list[float]] | None, list[float], str]:
+    if not info:
+        return None, [], "unknown"
+    return (
+        _reshape_k(info.get("camera_matrix")),
+        [float(x) for x in (info.get("distortion_coefficients") or [])],
+        str(info.get("distortion_model", "plumb_bob")),
+    )
 
 
 def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
@@ -140,7 +154,7 @@ class StreamHub:
 
     def start(self) -> None:
         for cfg in self.camera_configs.values():
-            target = self._run_wrist_rtsp if cfg.type == "wrist_rtsp" else self._run_http_camera
+            target = self._run_wrist if cfg.type in ("wrist", "wrist_rtsp") else self._run_http_camera
             t = threading.Thread(target=target, args=(cfg,), name=f"cam-{cfg.id}", daemon=True)
             t.start()
             self._threads.append(t)
@@ -199,87 +213,62 @@ class StreamHub:
         )
 
     def _run_http_camera(self, cfg: CameraConfig) -> None:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         period = 1.0 / max(0.5, cfg.pull_hz)
-        cached_intr: tuple[list[list[float]] | None, list[float], str] = (None, [], "unknown")
+        K, D, model = _intrinsics(None)
         next_intr_t = 0.0
-        base = cfg.url.rstrip("/")
-        query = ("?" + urlencode({"camera": cfg.camera})) if cfg.camera else ""
-
-        while not self._stop.is_set():
-            t0 = time.monotonic()
-            try:
-                if cfg.type == "head_http" and t0 >= next_intr_t:
-                    next_intr_t = t0 + 10.0
-                    try:
-                        with opener.open(f"{base}/api/intrinsic{query}", timeout=2.0) as r:
-                            info = json.load(r)
-                        if info.get("available"):
-                            K = _reshape_k(info.get("camera_matrix"))
-                            D = [float(x) for x in (info.get("distortion_coefficients") or [])]
-                            cached_intr = (K, D, str(info.get("distortion_model", "plumb_bob")))
-                    except Exception:
-                        pass
-                frame_url = f"{base}/frame/color.jpg{query}" if cfg.type == "head_http" else cfg.url
-                with opener.open(frame_url, timeout=2.5) as resp:
-                    jpeg = resp.read()
-                dims = _jpeg_dimensions(jpeg)
-                bgr = None
-                if dims is None:
-                    import cv2
-                    bgr = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-                    if bgr is None:
-                        raise RuntimeError("Invalid JPEG stream")
-                    dims = (bgr.shape[1], bgr.shape[0])
-                self._store_frame(
-                    cfg, bgr=bgr, jpeg_bytes=jpeg, width=dims[0], height=dims[1],
-                    K=cached_intr[0], D=cached_intr[1], dist_model=cached_intr[2],
-                )
-            except Exception as exc:
-                with self._lock:
-                    self._errors[cfg.id] = f"{type(exc).__name__}: {exc}"
-            self._stop.wait(max(0.01, period - (time.monotonic() - t0)))
-
-    def _run_wrist_rtsp(self, cfg: CameraConfig) -> None:
-        period = 1.0 / max(0.5, cfg.pull_hz)
-        cam = None
-        cached_size = None
-        cached_intr: tuple[list[list[float]] | None, list[float], str] = (None, [], "unknown")
-        try:
-            from wrist_camera import WristCamera, get_intrinsics
-            cam = WristCamera(cfg.device, stream=cfg.stream)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        source = HeadCamera(cfg.camera, base_url=cfg.url) if cfg.type == "head_http" else nullcontext()
+        with source as head:
             while not self._stop.is_set():
                 t0 = time.monotonic()
                 try:
-                    bgr = cam.grab(timeout=2.5, fresh=False)
-                    h, w = bgr.shape[:2]
-                    if (w, h) != cached_size:
-                        cached_size = (w, h)
-                        try:
-                            prof = get_intrinsics(cfg.device, width=w, height=h)
-                            K = _reshape_k(prof.get("camera_matrix")) if prof else None
-                            D = [float(x) for x in (prof.get("distortion_coefficients") or [])] if prof else []
-                            model = str(prof.get("distortion_model", "plumb_bob")) if K else "unknown"
-                            cached_intr = (K, D, model)
-                        except Exception:
-                            cached_intr = (None, [], "unknown")
+                    if head is not None:
+                        if t0 >= next_intr_t:
+                            next_intr_t = t0 + 10.0
+                            try:
+                                K, D, model = _intrinsics(head.intrinsics())
+                            except (OSError, ValueError, KeyError) as exc:
+                                logging.getLogger(__name__).warning("%s intrinsics: %s", cfg.id, exc)
+                        jpeg = head.grab_jpeg(timeout=2.5, fresh=False)
+                    else:
+                        with opener.open(cfg.url, timeout=2.5) as resp:
+                            jpeg = resp.read()
+                    dims = _jpeg_dimensions(jpeg)
+                    bgr = None
+                    if dims is None:
+                        bgr = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                        if bgr is None:
+                            raise RuntimeError("Invalid JPEG stream")
+                        dims = (bgr.shape[1], bgr.shape[0])
                     self._store_frame(
-                        cfg, bgr=bgr, jpeg_bytes=None, width=w, height=h,
-                        K=cached_intr[0], D=cached_intr[1], dist_model=cached_intr[2],
+                        cfg, bgr=bgr, jpeg_bytes=jpeg, width=dims[0], height=dims[1],
+                        K=K, D=D, dist_model=model,
                     )
-                except Exception as exc:
+                except (OSError, HTTPException, RuntimeError, ValueError, cv2.error) as exc:
                     with self._lock:
                         self._errors[cfg.id] = f"{type(exc).__name__}: {exc}"
                 self._stop.wait(max(0.01, period - (time.monotonic() - t0)))
-        except Exception as exc:
+
+    def _run_wrist(self, cfg: CameraConfig) -> None:
+        period = 1.0 / max(0.5, cfg.pull_hz)
+        try:
+            with WristCamera(cfg.device, stream=cfg.stream) as cam:
+                K, D, model = _intrinsics(cam.intrinsics())
+                while not self._stop.is_set():
+                    t0 = time.monotonic()
+                    try:
+                        bgr = cam.grab(timeout=2.5, fresh=False)
+                        self._store_frame(
+                            cfg, bgr=bgr, jpeg_bytes=None, width=cam.width, height=cam.height,
+                            K=K, D=D, dist_model=model,
+                        )
+                    except (OSError, RuntimeError, ValueError, cv2.error) as exc:
+                        with self._lock:
+                            self._errors[cfg.id] = f"{type(exc).__name__}: {exc}"
+                    self._stop.wait(max(0.01, period - (time.monotonic() - t0)))
+        except (OSError, RuntimeError, ValueError, KeyError, yaml.YAMLError) as exc:
             with self._lock:
                 self._errors[cfg.id] = f"{type(exc).__name__}: {exc}"
-        finally:
-            if cam is not None:
-                try:
-                    cam.close()
-                except Exception:
-                    pass
 
     def get_live_frame(self, cam_id: str) -> LiveCameraFrame | None:
         with self._lock:

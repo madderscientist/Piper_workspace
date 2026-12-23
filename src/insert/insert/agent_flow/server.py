@@ -12,12 +12,12 @@ from pathlib import Path
 import threading
 import time
 from typing import Any, Sequence
-from urllib.error import URLError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 import cv2
+from head_camera import HeadCamera
 import numpy as np
 from piper_x_driver.configuration import default_config_path
 import rclpy
@@ -187,9 +187,8 @@ class AgentInsertNode(InsertDashboardNode):
         self.auto_stop_stationary: bool = False
         self._tip_trace: deque[tuple[float, np.ndarray]] = deque(maxlen=60)
 
-        # Direct RTSP wrist camera reader (no ROS camera_node required)
-        self._wrist_rtsp = None
-        self._wrist_rtsp_lock = threading.Lock()
+        self._wrist_camera: WristCamera | None = None
+        self._wrist_camera_lock = threading.Lock()
         self.wrist_preview_enabled: bool = True
         if self.extrinsics:
             loaded_keys = [k for k in ('head_1', 'head_2') if k in self.extrinsics]
@@ -199,26 +198,18 @@ class AgentInsertNode(InsertDashboardNode):
     def shutdown_streams(self) -> None:
         self.stop_event.set()
         self._job_cancel.set()
-        with self._wrist_rtsp_lock:
-            rtsp = self._wrist_rtsp
-            self._wrist_rtsp = None
-        if rtsp is not None:
-            try:
-                rtsp.close()
-            except BaseException:
-                pass
+        self._close_wrist_camera()
+
+    def _close_wrist_camera(self) -> None:
+        with self._wrist_camera_lock:
+            if self._wrist_camera is not None:
+                self._wrist_camera.close()
+                self._wrist_camera = None
 
     def set_wrist_preview(self, enabled: bool) -> dict[str, Any]:
         self.wrist_preview_enabled = bool(enabled)
         if not self.wrist_preview_enabled:
-            with self._wrist_rtsp_lock:
-                rtsp = self._wrist_rtsp
-                self._wrist_rtsp = None
-            if rtsp is not None:
-                try:
-                    rtsp.close()
-                except Exception:
-                    pass
+            self._close_wrist_camera()
         msg = '已开启腕部相机实时预览' if self.wrist_preview_enabled else '已暂停腕部相机实时预览'
         self._log('INFO', msg)
         return {'ok': True, 'wrist_preview_enabled': self.wrist_preview_enabled, 'message': msg}
@@ -237,57 +228,46 @@ class AgentInsertNode(InsertDashboardNode):
             return {'online': False, 'cameras': [], 'error': str(exc)}
 
     def grab_head_bgr(self, camera: str, *, fresh: bool = True, timeout: float = 3.5) -> np.ndarray:
-        qs = urlencode({'camera': camera, **({'fresh': '1'} if fresh else {})})
-        url = f'{self.head_camera_url}/frame/color.jpg?{qs}'
-        try:
-            with urlopen(url, timeout=timeout) as resp:
-                raw = resp.read()
-        except URLError as exc:
-            raise RuntimeError(f'无法从 head_camera 拉取 {camera} 图像 ({url}): {exc.reason}') from exc
-        arr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if arr is None:
-            raise RuntimeError(f'解码 {camera} JPEG 图像失败')
-        return arr
+        with HeadCamera(camera, base_url=self.head_camera_url) as cam:
+            return cam.grab(timeout=timeout, fresh=fresh)
 
     def get_head_intrinsic(self, camera: str) -> dict[str, Any]:
-        url = f'{self.head_camera_url}/api/intrinsic?{urlencode({"camera": camera})}'
-        try:
-            with urlopen(url, timeout=2.0) as resp:
-                info = json.loads(resp.read().decode('utf-8'))
-            if info.get('available'):
-                return info
-        except Exception:
-            pass
-        raise RuntimeError(f'外部相机 {camera} 尚未标定内参，请先在 head_camera 标定内参')
+        with HeadCamera(camera, base_url=self.head_camera_url) as cam:
+            info = cam.intrinsics()
+        if info is None:
+            raise RuntimeError(f'外部相机 {camera} 尚未标定内参，请先在 head_camera 标定内参')
+        return info
 
-    def _ensure_wrist_rtsp(self):
-        with self._wrist_rtsp_lock:
-            if self._wrist_rtsp is None:
-                self._wrist_rtsp = WristCamera(self.arm_id, stream='stream1', fps=12)
-            return self._wrist_rtsp
+    def _wrist_preview_camera(self) -> WristCamera | None:
+        with self._wrist_camera_lock:
+            if not self.wrist_preview_enabled or self.stop_event.is_set():
+                return None
+            if self._wrist_camera is None:
+                self._wrist_camera = WristCamera(self.arm_id, fps=12)
+            return self._wrist_camera
 
     def grab_wrist_preview_bgr(self) -> np.ndarray | None:
-        if not self.wrist_preview_enabled:
-            return None
         try:
-            rtsp = self._ensure_wrist_rtsp()
-            frame = rtsp.latest()
-            if frame is None:
-                frame = rtsp.grab(timeout=2.5, fresh=False)
-            return frame
-        except Exception:
+            wrist = self._wrist_preview_camera()
+            return wrist.grab(timeout=2.5, fresh=False) if wrist is not None else None
+        except (OSError, RuntimeError, ValueError, cv2.error) as exc:
+            self.get_logger().debug(f'腕部相机预览暂不可用：{exc}')
             return None
 
     def grab_wrist_calib_bgr(self) -> np.ndarray:
-        """Grab 1920x1080 stream0 frame for sharpest ChArUco corners, falling back to active stream."""
+        """Reuse the active capture when it already supplies the highest resolution."""
+        profiles = resolve_arm_camera(self.arm_id)['profiles']
+        best = max(profiles, key=lambda p: p['width'] * p['height'])
+        camera = self._wrist_preview_camera()
+        if camera is not None and (camera.width, camera.height) == (best['width'], best['height']):
+            return camera.grab(fresh=True, timeout=6.0)
         try:
-            return grab_frame(self.arm_id, stream='stream0', timeout=6.0)
-        except Exception:
+            return grab_frame(self.arm_id, stream=best['name'], timeout=6.0)
+        except (RuntimeError, OSError):
             preview = self.grab_wrist_preview_bgr()
             if preview is not None:
                 return preview.copy()
-            ip = resolve_arm_camera(self.arm_id).get('ip', '')
-            raise RuntimeError(f'无法连接腕部相机 camera_{self.arm_id} ({ip})，请检查网口与供电')
+            raise
 
     def get_annotated_jpeg(self, key: str) -> bytes | None:
         with self.lock:
@@ -318,7 +298,7 @@ class AgentInsertNode(InsertDashboardNode):
             q_snap = tuple(float(v) for v in self.joint_positions[:6])
 
         if get_extrinsic(self.arm_id) is None:
-            raise RuntimeError(f'缺少 camera_{self.arm_id} 的手眼外参，请先在 wrist_camera 标定')
+            raise RuntimeError(f'缺少 {self.arm_id} 腕部相机的手眼外参，请先在 wrist_camera 标定')
         offsets = (
             None
             if self.gravity_model is None
@@ -341,7 +321,7 @@ class AgentInsertNode(InsertDashboardNode):
         h2_intr = self.get_head_intrinsic('head_2')
         w_intr = get_intrinsics(self.arm_id, width=wrist_bgr.shape[1], height=wrist_bgr.shape[0])
         if w_intr is None:
-            raise RuntimeError(f'缺少 camera_{self.arm_id} 的内参，请先在 wrist_camera 标定')
+            raise RuntimeError(f'缺少 {self.arm_id} 腕部相机的内参，请先在 wrist_camera 标定')
 
         det_w = detect_charuco_pose(
             wrist_bgr, w_intr['camera_matrix'], w_intr['distortion_coefficients'],

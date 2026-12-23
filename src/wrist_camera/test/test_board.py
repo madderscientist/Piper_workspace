@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from wrist_camera import transforms
-from wrist_camera.board import Board, probe
+from wrist_camera.calibration.board import Board, probe
 from .conftest import BOARD_CONFIG, front_pose, render
 
 K = np.array([[900.0, 0, 640.0], [0, 900.0, 360.0], [0, 0, 1.0]])

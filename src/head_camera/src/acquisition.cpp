@@ -3,21 +3,14 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <linux/videodev2.h>
-#include <poll.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <unistd.h>
 
 #include <opencv2/imgcodecs.hpp>
 #include <yaml-cpp/yaml.h>
@@ -26,38 +19,6 @@ namespace head_camera
 {
 namespace
 {
-int xioctl(int fd, unsigned long request, void * arg)
-{
-  int r = 0;
-  do {
-    r = ::ioctl(fd, request, arg);
-  } while (r == -1 && errno == EINTR);
-  return r;
-}
-
-std::string read_uvc_serial(const std::string & dev_name)
-{
-  std::error_code ec;
-  fs::path cur = fs::canonical(fs::path("/sys/class/video4linux") / dev_name / "device", ec);
-  if (ec) return "";
-  for (int depth = 0; !cur.empty() && depth < 4; ++depth, cur = cur.parent_path()) {
-    const fs::path serial_file = cur / "serial";
-    std::error_code file_ec;
-    if (fs::is_regular_file(serial_file, file_ec)) {
-      std::ifstream in(serial_file);
-      std::string val;
-      std::getline(in, val);
-      while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
-        val.pop_back();
-      }
-      if (!val.empty()) {
-        return val;
-      }
-    }
-  }
-  return "";
-}
-
 std::string trim_copy(const std::string & s)
 {
   size_t b = 0;
@@ -67,241 +28,22 @@ std::string trim_copy(const std::string & s)
   return s.substr(b, e - b);
 }
 
-std::string alias_for_serial(const std::vector<CameraSpec> & specs, const std::string & serial)
+const CameraSpec * find_spec(const std::vector<CameraSpec> & specs, const std::string & selector)
 {
-  if (serial.empty()) return "";
+  if (selector.empty()) return nullptr;
   for (const auto & spec : specs) {
-    if (spec.serial == serial && !spec.name.empty()) {
-      return spec.name;
+    if (spec.name == selector || spec.usb.serial == selector || spec.usb.device == selector) {
+      return &spec;
     }
   }
-  return "";
+  return nullptr;
 }
 
-UvcDeviceInfo resolve_uvc_device(const Options & options)
+usb_camera::Config capture_config(const Options & target)
 {
-  const auto devices = discover_uvc_devices();
-  if (!options.serial.empty()) {
-    for (const auto & d : devices) {
-      if (d.serial == options.serial) {
-        return d;
-      }
-    }
-    throw std::runtime_error("camera with serial " + options.serial + " not found; check USB connection");
-  }
-  if (!options.camera.empty() && options.camera != "all" && options.camera != "both" && options.camera != "*") {
-    for (const auto & spec : options.cameras) {
-      if (spec.name == options.camera) {
-        if (!spec.serial.empty()) {
-          for (const auto & d : devices) {
-            if (d.serial == spec.serial) return d;
-          }
-          throw std::runtime_error("camera " + spec.name + " (serial " + spec.serial + ") not found");
-        }
-        if (!spec.video_device.empty()) {
-          return {0, spec.video_device, spec.name, "", "", false};
-        }
-      }
-    }
-    for (const auto & d : devices) {
-      if (d.serial == options.camera || d.path == options.camera) {
-        return d;
-      }
-    }
-  }
-  if (!options.video_device.empty()) {
-    for (const auto & d : devices) {
-      if (d.path == options.video_device) return d;
-    }
-    return {0, options.video_device, "", "", "", false};
-  }
-  if (options.device >= devices.size()) {
-    throw std::runtime_error("UVC MJPG camera index " + std::to_string(options.device) +
-      " not found; check USB connection or run 'head_camera list'");
-  }
-  return devices[options.device];
+  return {target.video_device, target.serial, target.width, target.height,
+    static_cast<double>(target.fps), target.input_format};
 }
-
-class UvcCamera
-{
-public:
-  explicit UvcCamera(const Options & options)
-  {
-    const auto info = resolve_uvc_device(options);
-    path_ = info.path;
-    serial_ = info.serial;
-    fd_ = ::open(path_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (fd_ < 0) {
-      throw std::runtime_error("opening " + path_ + " failed: " + std::strerror(errno));
-    }
-    try {
-      const auto [req_w, req_h] = color_dimensions(options.color);
-      v4l2_format fmt{};
-      fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-      fmt.fmt.pix.width = static_cast<uint32_t>(req_w);
-      fmt.fmt.pix.height = static_cast<uint32_t>(req_h);
-      fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
-      fmt.fmt.pix.field = V4L2_FIELD_NONE;
-      if (xioctl(fd_, VIDIOC_S_FMT, &fmt) != 0) {
-        throw std::runtime_error("setting V4L2 MJPG format on " + path_ + " failed");
-      }
-      if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG ||
-        static_cast<int>(fmt.fmt.pix.width) != req_w ||
-        static_cast<int>(fmt.fmt.pix.height) != req_h)
-      {
-        throw std::runtime_error(path_ + " rejected MJPG " +
-          std::to_string(req_w) + "x" + std::to_string(req_h));
-      }
-      width_ = static_cast<int>(fmt.fmt.pix.width);
-      height_ = static_cast<int>(fmt.fmt.pix.height);
-
-      v4l2_streamparm parm{};
-      parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-      parm.parm.capture.timeperframe.numerator = 1;
-      parm.parm.capture.timeperframe.denominator = static_cast<uint32_t>(options.fps);
-      xioctl(fd_, VIDIOC_S_PARM, &parm);
-
-      v4l2_requestbuffers req{};
-      req.count = 3;
-      req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-      req.memory = V4L2_MEMORY_MMAP;
-      if (xioctl(fd_, VIDIOC_REQBUFS, &req) != 0 || req.count < 2) {
-        throw std::runtime_error("allocating V4L2 mmap buffers on " + path_ + " failed");
-      }
-      buffers_.resize(req.count);
-      for (uint32_t i = 0; i < req.count; ++i) {
-        v4l2_buffer buf{};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        if (xioctl(fd_, VIDIOC_QUERYBUF, &buf) != 0) {
-          throw std::runtime_error("querying V4L2 buffer failed");
-        }
-        void * ptr = ::mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, buf.m.offset);
-        if (ptr == MAP_FAILED) {
-          throw std::runtime_error("mmap V4L2 buffer failed");
-        }
-        buffers_[i] = {ptr, buf.length};
-      }
-      for (uint32_t i = 0; i < req.count; ++i) {
-        v4l2_buffer buf{};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        if (xioctl(fd_, VIDIOC_QBUF, &buf) != 0) {
-          throw std::runtime_error("queueing V4L2 buffer failed");
-        }
-      }
-      v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-      if (xioctl(fd_, VIDIOC_STREAMON, &type) != 0) {
-        if (errno == ENOSPC) {
-          throw std::runtime_error("starting stream on " + path_ +
-            " failed (ENOSPC: USB 2.0 hub bandwidth full; move one camera to a USB 3.0 port or separate USB controller)");
-        }
-        throw std::runtime_error("starting V4L2 stream on " + path_ + " failed: " + std::strerror(errno));
-      }
-      streaming_ = true;
-    } catch (...) {
-      cleanup();
-      throw;
-    }
-  }
-
-  ~UvcCamera() {cleanup();}
-
-  int width() const {return width_;}
-  int height() const {return height_;}
-  const std::string & path() const {return path_;}
-  const std::string & serial() const {return serial_;}
-
-  std::vector<uint8_t> poll_jpeg(uint64_t & timestamp_usec)
-  {
-    pollfd pfd{fd_, POLLIN, 0};
-    const int r = ::poll(&pfd, 1, 100);
-    if (r == 0 || (r < 0 && errno == EINTR)) {
-      return {};
-    }
-    if (r < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-      throw std::runtime_error("V4L2 camera disconnected or failed on " + path_);
-    }
-    v4l2_buffer latest{};
-    bool have_latest = false;
-    while (true) {
-      v4l2_buffer buf{};
-      buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-      buf.memory = V4L2_MEMORY_MMAP;
-      if (xioctl(fd_, VIDIOC_DQBUF, &buf) != 0) {
-        if (errno == EAGAIN) {
-          break;
-        }
-        throw std::runtime_error("VIDIOC_DQBUF failed on " + path_);
-      }
-      if (have_latest) {
-        xioctl(fd_, VIDIOC_QBUF, &latest);
-      }
-      latest = buf;
-      have_latest = true;
-    }
-    if (!have_latest) {
-      return {};
-    }
-    std::vector<uint8_t> jpeg;
-    if (!(latest.flags & V4L2_BUF_FLAG_ERROR) && latest.bytesused >= 4 &&
-      latest.index < buffers_.size() && latest.bytesused <= buffers_[latest.index].length)
-    {
-      const auto * ptr = static_cast<const uint8_t *>(buffers_[latest.index].data);
-      size_t len = latest.bytesused;
-      while (len > 2 && ptr[len - 1] == 0) {
-        --len;
-      }
-      if (len >= 4 && ptr[0] == 0xff && ptr[1] == 0xd8 &&
-        ptr[len - 2] == 0xff && ptr[len - 1] == 0xd9)
-      {
-        jpeg.assign(ptr, ptr + len);
-        timestamp_usec = static_cast<uint64_t>(latest.timestamp.tv_sec) * 1000000ULL +
-          static_cast<uint64_t>(latest.timestamp.tv_usec);
-      }
-    }
-    if (xioctl(fd_, VIDIOC_QBUF, &latest) != 0) {
-      throw std::runtime_error("VIDIOC_QBUF failed on " + path_);
-    }
-    return jpeg;
-  }
-
-private:
-  struct MappedBuffer
-  {
-    void * data = nullptr;
-    size_t length = 0;
-  };
-
-  void cleanup()
-  {
-    if (streaming_ && fd_ >= 0) {
-      v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-      xioctl(fd_, VIDIOC_STREAMOFF, &type);
-      streaming_ = false;
-    }
-    for (auto & buf : buffers_) {
-      if (buf.data && buf.data != MAP_FAILED) {
-        ::munmap(buf.data, buf.length);
-      }
-    }
-    buffers_.clear();
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
-  }
-
-  std::string path_;
-  std::string serial_;
-  int fd_ = -1;
-  int width_ = 0;
-  int height_ = 0;
-  bool streaming_ = false;
-  std::vector<MappedBuffer> buffers_;
-};
 
 #if HEAD_CAMERA_HAS_K4A
 template<typename Reader>
@@ -523,191 +265,94 @@ void mark_failure(Dataset & data, const std::exception & original)
 }
 }  // namespace
 
-std::vector<UvcDeviceInfo> discover_uvc_devices()
-{
-  std::vector<std::pair<int, std::string>> candidates;
-  std::error_code ec;
-  for (const auto & entry : fs::directory_iterator("/dev", ec)) {
-    const auto name = entry.path().filename().string();
-    if (name.rfind("video", 0) != 0 || name.size() <= 5) {
-      continue;
-    }
-    bool digits = true;
-    for (size_t i = 5; i < name.size(); ++i) {
-      if (!std::isdigit(static_cast<unsigned char>(name[i]))) {
-        digits = false;
-        break;
-      }
-    }
-    if (digits) {
-      candidates.emplace_back(std::stoi(name.substr(5)), entry.path().string());
-    }
-  }
-  std::sort(candidates.begin(), candidates.end());
-
-  std::vector<UvcDeviceInfo> devices;
-  for (const auto & [num, path] : candidates) {
-    const int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) {
-      continue;
-    }
-    v4l2_capability cap{};
-    if (xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
-      const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ?
-        cap.device_caps : cap.capabilities;
-      if ((caps & V4L2_CAP_VIDEO_CAPTURE) && (caps & V4L2_CAP_STREAMING)) {
-        bool has_mjpg = false;
-        for (uint32_t idx = 0; ; ++idx) {
-          v4l2_fmtdesc fmt{};
-          fmt.index = idx;
-          fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-          if (xioctl(fd, VIDIOC_ENUM_FMT, &fmt) != 0) {
-            break;
-          }
-          if (fmt.pixelformat == V4L2_PIX_FMT_MJPEG) {
-            has_mjpg = true;
-            break;
-          }
-        }
-        if (has_mjpg) {
-          std::string card(reinterpret_cast<const char *>(cap.card));
-          std::string bus(reinterpret_cast<const char *>(cap.bus_info));
-          const bool kinect = card.find("Azure Kinect") != std::string::npos;
-          const std::string dev_name = "video" + std::to_string(num);
-          devices.push_back({num, path, std::move(card), read_uvc_serial(dev_name), std::move(bus), kinect});
-        }
-      }
-    }
-    ::close(fd);
-  }
-  std::sort(devices.begin(), devices.end(), [](const UvcDeviceInfo & a, const UvcDeviceInfo & b) {
-    if (a.is_kinect != b.is_kinect) return a.is_kinect > b.is_kinect;
-    if (!a.serial.empty() && !b.serial.empty() && a.serial != b.serial) return a.serial < b.serial;
-    return a.number < b.number;
-  });
-  return devices;
-}
-
 std::vector<Options> resolve_serve_targets(const Options & options)
 {
+  const auto selector = trim_copy(options.camera);
+  const bool explicit_device = options.device_explicit || !options.video_device.empty() ||
+    !options.serial.empty();
+  if (selector.empty() && !explicit_device && options.cameras.empty()) {
+    throw std::invalid_argument(
+      "no head cameras configured in $PIPER_CONFIG_DIR/head_camera; specify --camera, "
+      "--serial, --video-device or --device");
+  }
   if (options.depth_mode != "OFF") {
-    auto single = options;
-    if (single.camera_name.empty()) {
-      single.camera_name = "head_" + std::to_string(single.device + 1);
-    }
-    return {single};
-  }
-
-  const auto uvc = discover_uvc_devices();
-  if (options.device_explicit) {
-    auto single = options;
-    try {
-      const auto info = resolve_uvc_device(options);
-      single.video_device = info.path;
-      single.serial = info.serial;
-      single.camera_name = alias_for_serial(options.cameras, info.serial);
-    } catch (...) {
-    }
-    if (single.camera_name.empty()) {
-      single.camera_name = !single.serial.empty() ? single.serial :
-        ("head_" + std::to_string(single.device + 1));
-    }
-    return {single};
-  }
-
-  const std::string sel = trim_copy(options.camera);
-  if (sel.empty() || sel == "all" || sel == "both" || sel == "*") {
-    if (uvc.empty()) {
-      auto fallback = options;
-      fallback.camera_name = "head_1";
-      return {fallback};
-    }
-    std::vector<Options> targets;
-    std::vector<std::string> used_names;
-    for (size_t i = 0; i < uvc.size(); ++i) {
-      if (uvc.front().is_kinect && !uvc[i].is_kinect) {
-        continue;
-      }
-      auto t = options;
-      t.device = static_cast<uint32_t>(i);
-      t.serial = uvc[i].serial;
-      t.video_device = uvc[i].path;
-      std::string name = alias_for_serial(options.cameras, uvc[i].serial);
-      if (name.empty()) {
-        for (size_t n = 1; ; ++n) {
-          const std::string cand = "head_" + std::to_string(n);
-          if (std::find(used_names.begin(), used_names.end(), cand) == used_names.end() &&
-            std::find_if(options.cameras.begin(), options.cameras.end(),
-              [&](const CameraSpec & s) {return s.name == cand;}) == options.cameras.end())
-          {
-            name = cand;
-            break;
-          }
-        }
-      }
-      used_names.push_back(name);
-      t.camera_name = name;
-      targets.push_back(std::move(t));
-    }
-    return targets;
+    auto target = options;
+    target.camera_name = "head_" + std::to_string(target.device + 1);
+    return {target};
   }
 
   std::vector<Options> targets;
-  std::stringstream ss(sel);
-  std::string item;
-  while (std::getline(ss, item, ',')) {
-    const auto tok = trim_copy(item);
-    if (tok.empty()) continue;
-    auto t = options;
-    t.camera = tok;
-    bool matched_spec = false;
-    for (const auto & spec : options.cameras) {
-      if (spec.name == tok || (!spec.serial.empty() && spec.serial == tok)) {
-        t.camera_name = spec.name;
-        t.serial = spec.serial;
-        t.video_device = spec.video_device;
-        matched_spec = true;
-        break;
+  const auto add = [&](const std::string & name, const usb_camera::Config & usb) {
+      auto t = options;
+      t.camera_name = name;
+      t.serial = usb.serial;
+      t.video_device = usb.device;
+      if (!options.color_explicit && usb.width && usb.height) {
+        t.width = usb.width;
+        t.height = usb.height;
+        t.color = std::to_string(t.height) + "p";
+      } else {
+        std::tie(t.width, t.height) = color_dimensions(t.color);
+      }
+      if (!options.fps_explicit && usb.fps) t.fps = static_cast<int>(usb.fps);
+      if (!usb.input_format.empty()) t.input_format = usb.input_format;
+      targets.push_back(std::move(t));
+    };
+  const auto add_device = [&](const usb_camera::Device & device) {
+      const auto * spec = find_spec(options.cameras, device.serial);
+      if (!spec) spec = find_spec(options.cameras, device.path);
+      if (spec) {
+        add(spec->name, spec->usb);
+      } else {
+        usb_camera::Config usb;
+        usb.device = device.path;
+        usb.serial = device.serial;
+        add(device.serial.empty() ? fs::path(device.path).filename().string() : device.serial, usb);
+      }
+    };
+  if (explicit_device) {
+    if (!options.serial.empty() || !options.video_device.empty()) {
+      add_device({options.video_device, options.serial, {}, {}, {}});
+    } else {
+      const auto devices = usb_camera::discover_devices();
+      if (options.device >= devices.size()) throw std::invalid_argument("unknown USB device index");
+      add_device(devices[options.device]);
+    }
+  } else if (selector.empty()) {
+    for (const auto & spec : options.cameras) add(spec.name, spec.usb);
+  } else if (selector == "all" || selector == "both" || selector == "*") {
+    for (const auto & device : usb_camera::discover_devices()) add_device(device);
+  } else {
+    std::stringstream ss(selector);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      const auto token = trim_copy(item);
+      if (token.empty()) continue;
+      if (const auto * spec = find_spec(options.cameras, token)) {
+        add(spec->name, spec->usb);
+      } else if (token.rfind("/dev/", 0) == 0) {
+        add_device({token, {}, {}, {}, {}});
+      } else {
+        const auto devices = usb_camera::discover_devices();
+        size_t i = 0;
+        while (i < devices.size() && token != devices[i].serial && token != std::to_string(i)) ++i;
+        if (i < devices.size()) add_device(devices[i]);
+        else add_device({{}, token, {}, {}, {}});
       }
     }
-    if (!matched_spec) {
-      bool matched_live = false;
-      for (size_t i = 0; i < uvc.size(); ++i) {
-        if (uvc[i].serial == tok || uvc[i].path == tok || std::to_string(i) == tok) {
-          t.serial = uvc[i].serial;
-          t.video_device = uvc[i].path;
-          t.camera_name = alias_for_serial(options.cameras, uvc[i].serial);
-          if (t.camera_name.empty()) {
-            t.camera_name = !uvc[i].serial.empty() ? uvc[i].serial : ("head_" + std::to_string(i + 1));
-          }
-          matched_live = true;
-          break;
-        }
-      }
-      if (!matched_live) {
-        t.camera_name = tok;
-        if (tok.rfind("/dev/", 0) == 0) {
-          t.video_device = tok;
-        } else {
-          t.serial = tok;
-        }
-      }
-    }
-    targets.push_back(std::move(t));
   }
-  if (targets.empty()) {
-    throw std::invalid_argument("empty --camera selector");
-  }
+  if (targets.empty()) throw std::invalid_argument("no matching USB camera for --camera " + selector);
   return targets;
 }
 
 void list_devices()
 {
   const auto specs = load_camera_specs(default_camera_dir());
-  const auto uvc = discover_uvc_devices();
+  const auto uvc = usb_camera::discover_devices();
   for (size_t i = 0; i < uvc.size(); ++i) {
-    const auto alias = alias_for_serial(specs, uvc[i].serial);
-    std::cout << i << ": [" << (alias.empty() ? "new" : alias) << "] "
+    const auto * spec = find_spec(specs, uvc[i].serial);
+    if (!spec) spec = find_spec(specs, uvc[i].path);
+    std::cout << i << ": [" << (spec ? spec->name : "new") << "] "
               << "serial=" << (uvc[i].serial.empty() ? "unknown" : uvc[i].serial)
               << "  " << uvc[i].path << "  (" << uvc[i].card;
     if (!uvc[i].bus_info.empty()) {
@@ -738,8 +383,9 @@ void list_devices()
 Result acquire(const Options & options, const volatile std::sig_atomic_t & stopped)
 {
   if (options.depth_mode == "OFF") {
-    UvcCamera camera(options);
-    Dataset data(options, {}, camera.serial().empty() ? camera.path() : camera.serial());
+    const auto target = resolve_serve_targets(options).front();
+    usb_camera::Capture camera(capture_config(target));
+    Dataset data(target, {}, camera.serial().empty() ? camera.path() : camera.serial());
     try {
       auto last_frame = std::chrono::steady_clock::now();
       auto last_warning = last_frame;
@@ -925,7 +571,7 @@ Result export_recording(const Options & options, const volatile std::sig_atomic_
 void stream_camera(const Options & options, const std::atomic_bool & stopped, WebState & state)
 {
   if (options.depth_mode == "OFF") {
-    UvcCamera camera(options);
+    usb_camera::Capture camera(capture_config(options));
     state.camera_connected(camera.width(), camera.height(), camera.path(), camera.serial());
     auto last_frame = std::chrono::steady_clock::now();
     auto last_warning = last_frame;

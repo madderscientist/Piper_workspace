@@ -1,4 +1,4 @@
-"""PiPER-X 单臂腕部相机内外参标定服务（纯 Python HTTP + RTSP 直连，非 ROS 节点）。"""
+"""PiPER-X 单臂腕部相机内外参标定服务（HTTP，非 ROS 节点）。"""
 
 from __future__ import annotations
 
@@ -12,14 +12,10 @@ import cv2
 import numpy as np
 import yaml
 
-from wrist_camera import extrinsic, intrinsic
-from wrist_camera.board import Board, probe
-from wrist_camera.rtsp import (
-    default_board_config_path,
-    default_cameras_config_path,
-    load_cameras_config,
-)
-from wrist_camera.sources import (
+from wrist_camera import default_cameras_config_path, load_cameras_config
+from wrist_camera.calibration import default_board_config_path, extrinsic, intrinsic
+from wrist_camera.calibration.board import Board, probe
+from wrist_camera.calibration.sources import (
     CameraSource,
     Frames,
     GRIPPER_BASE_WITHOUT_FLANGE_TOP_Z_M,
@@ -29,7 +25,7 @@ from wrist_camera.sources import (
     select_arm_camera,
 )
 from wrist_camera.storage import Store, find_intrinsic, save_board_config
-from wrist_camera.webui import Panel, make_handler
+from wrist_camera.calibration.webui import Panel, make_handler
 
 
 class CalibrationApp:

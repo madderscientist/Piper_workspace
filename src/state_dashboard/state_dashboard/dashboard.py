@@ -60,18 +60,18 @@ def load_camera_calibrations(config_dir: Path | None = None) -> dict[str, dict[s
     except Exception:
         return {}
     sig = []
-    for name, cfg in cameras.items():
+    for arm, cfg in cameras.items():
         cf = cfg.get('calibration_file') or ''
         try:
             mtime = Path(cf).stat().st_mtime if cf else None
         except OSError:
             mtime = None
-        sig.append((name, cf, mtime))
+        sig.append((arm, cfg['name'], cf, mtime))
     sig_tuple = tuple(sig)
     if _CAMERA_CALIB_CACHE['sig'] == sig_tuple:
         return _CAMERA_CALIB_CACHE['data']
     by_arm: dict[str, dict[str, Any]] = {}
-    for cam_name, cfg in cameras.items():
+    for cfg in cameras.values():
         cal = load_camera_calibration(cfg.get('calibration_file'))
         ext = cal.get('extrinsics')
         if not isinstance(ext, dict):
@@ -81,7 +81,7 @@ def load_camera_calibrations(config_dir: Path | None = None) -> dict[str, dict[s
             continue
         intr_list = cal.get('intrinsics') or []
         by_arm[f'/{arm_key}'] = {
-            'camera': cam_name,
+            'camera': cfg['name'],
             'parent': ext.get('parent', 'gripper_base_top'),
             'reference_point': ext.get('reference_point', 'gripper_base_top'),
             'translation': [float(v) for v in (ext.get('translation') or [0.0, 0.0, 0.0])[:3]],

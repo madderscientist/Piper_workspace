@@ -508,7 +508,8 @@ WebState::WebState(const Options & options)
   state_.video_device = options.video_device;
   state_.depth_enabled = (options.depth_mode != "OFF");
   state_.color_enabled = (options.color != "OFF");
-  const auto [w, h] = color_dimensions(options.color);
+  const auto [w, h] = options.width ? std::make_pair(options.width, options.height) :
+    color_dimensions(options.color);
   state_.width = w;
   state_.height = h;
 }

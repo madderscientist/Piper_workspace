@@ -17,6 +17,7 @@
   <exec_depend>piper_x_interfaces</exec_depend>
   <exec_depend>piper_x_driver</exec_depend>
   <exec_depend>wrist_camera</exec_depend>
+  <exec_depend>head_camera</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

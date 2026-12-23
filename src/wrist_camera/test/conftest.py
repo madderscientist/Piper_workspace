@@ -8,7 +8,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wrist_camera import transforms  # noqa: E402
-from wrist_camera.board import Board  # noqa: E402
+from wrist_camera.calibration.board import Board  # noqa: E402
 
 BOARD_CONFIG = {
     'board': {'squares_x': 9, 'squares_y': 12, 'square_size': 0.030,

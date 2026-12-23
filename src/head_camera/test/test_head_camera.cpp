@@ -28,6 +28,29 @@ protected:
   hc::fs::path root;
 };
 
+TEST_F(HeadCameraTest, DefaultRgbTargetsAreConfiguredOnly)
+{
+  auto options = hc::parse_options({"serve"});
+  options.cameras.clear();
+  EXPECT_THROW(hc::resolve_serve_targets(options), std::invalid_argument);
+  options.camera = "/dev/video42";
+  EXPECT_EQ(hc::resolve_serve_targets(options).at(0).video_device, "/dev/video42");
+
+  hc::write_text(root / "head_test.yaml",
+    "driver: usb_camera\ndevice: /dev/video42\nwidth: 640\nheight: 480\nfps: 25\ninput_format: yuyv422\n");
+  hc::write_text(root / "head_old.yaml.disabled", "serial: unused\n");
+  options.camera.clear();
+  options.cameras = hc::load_camera_specs(root);
+  const auto targets = hc::resolve_serve_targets(options);
+  ASSERT_EQ(targets.size(), 1u);
+  EXPECT_EQ(targets[0].camera_name, "head_test");
+  EXPECT_EQ(targets[0].video_device, "/dev/video42");
+  EXPECT_EQ(targets[0].width, 640);
+  EXPECT_EQ(targets[0].height, 480);
+  EXPECT_EQ(targets[0].fps, 25);
+  EXPECT_EQ(targets[0].input_format, "yuyv422");
+}
+
 TEST_F(HeadCameraTest, PureRgbAndDepthOptionValidation)
 {
   const auto serve_defaults = hc::parse_options({"serve"});

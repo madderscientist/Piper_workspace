@@ -34,23 +34,21 @@ cameras:
   - id: "head"
     role: "head"
     label: "头部相机 (head_2)"
-    type: "head_http"        # head_http | wrist_rtsp | http_jpeg
+    type: "head_http"        # head_http | wrist | http_jpeg
     url: "http://127.0.0.1:8310"
     camera: "head_2"         # 别名(head_1/head_2)或12位序列号；空串表示默认第一台
     pull_hz: 15.0
   - id: "wrist_left"
     role: "wrist_left"
     label: "左腕相机 (arm_3)"
-    type: "wrist_rtsp"
+    type: "wrist"
     device: "arm_3"
-    stream: "stream1"        # stream1 (720x480) | stream0 (1920x1080)
     pull_hz: 15.0
   - id: "wrist_right"
     role: "wrist_right"
     label: "右腕相机 (arm_4)"
-    type: "wrist_rtsp"
+    type: "wrist"
     device: "arm_4"
-    stream: "stream1"
     pull_hz: 15.0
 
 execution:

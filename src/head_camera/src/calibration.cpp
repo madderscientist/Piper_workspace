@@ -121,8 +121,8 @@ fs::path resolve_intrinsic_path(const Options & options)
   for (const auto & spec : options.cameras) {
     const bool match_name = !options.camera_name.empty() && spec.name == options.camera_name;
     const bool match_sel = !options.camera.empty() &&
-      (spec.name == options.camera || (!spec.serial.empty() && spec.serial == options.camera));
-    const bool match_ser = !options.serial.empty() && spec.serial == options.serial;
+      (spec.name == options.camera || (!spec.usb.serial.empty() && spec.usb.serial == options.camera));
+    const bool match_ser = !options.serial.empty() && spec.usb.serial == options.serial;
     if ((match_name || match_sel || match_ser) && !spec.calibration_file.empty()) {
       return spec.calibration_file;
     }
@@ -593,8 +593,8 @@ IntrinsicProfile calibrate_directory(const Options & options)
   const fs::path target = resolve_intrinsic_path(options);
   std::string cam_key = !options.serial.empty() ? options.serial : options.camera;
   for (const auto & spec : options.cameras) {
-    if (spec.name == cam_key && !spec.serial.empty()) {
-      cam_key = spec.serial;
+    if (spec.name == cam_key && !spec.usb.serial.empty()) {
+      cam_key = spec.usb.serial;
       break;
     }
   }

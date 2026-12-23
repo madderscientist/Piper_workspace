@@ -7,7 +7,7 @@ import math
 import cv2
 import numpy as np
 
-from wrist_camera.board import Board, Detection
+from wrist_camera.calibration.board import Board, Detection
 
 MIN_CORNERS = 8
 MIN_VIEWS = 6

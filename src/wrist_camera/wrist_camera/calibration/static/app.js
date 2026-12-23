@@ -527,7 +527,7 @@ function renderCoach() {
     if (!cam.online) {
       coachCard.classList.add('warn');
       titleEl.textContent = `🧭 下一步：等待连接 ${STATE.arm} 腕部相机（${cam.ip || cam.name}）`;
-      bodyEl.textContent = `当前尚未收到 RTSP 图像（${cam.url || cam.ip || cam.name}${cam.message ? '：' + cam.message : ''}）。请检查相机供电与专用网口 enp2s0 连接。`;
+      bodyEl.textContent = `当前尚未收到图像（${cam.ip || cam.name}${cam.message ? '：' + cam.message : ''}）。请检查相机连接、设备占用或共享服务。`;
     } else if (mismatch) {
       coachCard.classList.add('warn');
       titleEl.textContent = `🧭 下一步：点击相机右上角「切换」切换到 ${pKey} 档位`;
