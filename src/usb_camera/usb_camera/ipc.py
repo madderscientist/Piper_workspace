@@ -215,7 +215,8 @@ class SharedCameraService:
     def _drop_closed_clients(self) -> None:
         for client in tuple(self._clients):
             try:
-                client.recv(1, socket.MSG_PEEK)
+                if client.recv(4096):
+                    continue
             except BlockingIOError:
                 continue
             except OSError:

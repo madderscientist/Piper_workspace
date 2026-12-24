@@ -1,10 +1,11 @@
 import subprocess
+import time
 
 import cv2
 import numpy as np
 
 from usb_camera import UsbCamera
-from usb_camera.ipc import _paths
+from usb_camera.ipc import SharedCameraClient, _paths
 
 
 def test_usb_camera_autostarts_shared_service_and_releases_after_last_client(monkeypatch, tmp_path):
@@ -35,9 +36,12 @@ import numpy as np
 from usb_camera import ipc
 
 class Capture:
+    timestamp = 1233
+
     def read(self):
         time.sleep(0.01)
-        return 1234, jpeg
+        self.timestamp += 1
+        return self.timestamp, jpeg
 
     def close(self):
         pass
@@ -60,18 +64,21 @@ runpy.run_module('usb_camera.ipc_service', run_name='__main__')
         image = first.grab(timeout=3)
         assert image.shape == (6, 8, 3)
         assert np.allclose(image, cv2.resize(pixels, (8, 6)), atol=3)
-        assert first.timestamp_usec == 1234
+        assert first.timestamp_usec >= 1234
         assert cv2.imdecode(np.frombuffer(first.grab_jpeg(), np.uint8), cv2.IMREAD_COLOR).shape == (6, 8, 3)
 
-        second = UsbCamera({**cfg, 'device': str(alias)})
-        try:
-            assert second.grab(timeout=3).shape == (12, 16, 3)
+        with SharedCameraClient({**cfg, 'device': str(alias)}) as second:
+            stamp, image = second.read(timeout=3)
+            assert image.shape == (12, 16, 3)
             assert len(processes) == 1
             first.close()
-            assert second.grab(timeout=3).shape == (12, 16, 3)
+            # Leave notifications queued and exercise the other direction independently.
+            second._socket.sendall(b'\x01')
+            time.sleep(0.1)
+            resume = time.monotonic() + 0.05
+            later, _ = second.read(timeout=3, not_before=resume)
+            assert time.monotonic() >= resume and later > stamp + 1
             assert processes[0].poll() is None
-        finally:
-            second.close()
     finally:
         first.close()
 
