@@ -25,6 +25,8 @@ source ./setup_env.bash
 
 取图和读取标定无需启动 ROS 节点。业务代码只关心臂名，无需判断驱动类型。
 
+USB 腕相机始终通过[本机共享内存服务](../usb_camera/README.md#3-预览与共享)读取。服务按需启动，只有采集进程打开 USB；多个 `WristCamera` 客户端复用同一采集帧，最后一个客户端退出后释放。图像不经过 ROS；RTSP 腕相机行为不变。
+
 ```python
 from wrist_camera import WristCamera, get_intrinsics, get_extrinsic, grab_frame
 

@@ -1,59 +1,80 @@
-import threading
-import time
-from unittest.mock import patch
+import subprocess
 
 import cv2
 import numpy as np
 
 from usb_camera import UsbCamera
-from usb_camera.server import UsbServer
+from usb_camera.ipc import _paths
 
 
-def test_shared_clients_reuse_one_in_process_capture_and_release(tmp_path):
-    config = tmp_path / 'usb.yaml'
-    cfg = 'mode: shared\ndevice: /dev/video2\nwidth: 4\nheight: 2\n'
-    config.write_text(cfg)
-    frame = np.full((2, 4, 3), (7, 8, 9), np.uint8)
-
-    def read():
-        time.sleep(0.01)
-        return 1234, frame
-
-    with patch('usb_camera._core.Capture') as capture, UsbServer(0, config_file=config) as server:
-        capture.return_value.read.side_effect = read
-        config.write_text(cfg + f'share_port: {server.server_port}\n')
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            with UsbCamera('usb', config_file=config) as first:
-                assert np.array_equal(first.grab(), frame)
-                with UsbCamera('usb', config_file=config) as second:
-                    assert np.array_equal(second.grab(), frame)
-                    capture.assert_called_once_with('/dev/video2', '', 4, 2, 0, '')
-                assert np.array_equal(first.grab(), frame)
-            deadline = time.monotonic() + 2
-            while not capture.return_value.close.called and time.monotonic() < deadline:
-                time.sleep(0.01)
-            capture.return_value.close.assert_called_once()
-        finally:
-            server.shutdown()
-            thread.join()
-
-
-def test_serial_mjpeg_passthrough_and_bgr_decode():
+def test_usb_camera_autostarts_shared_service_and_releases_after_last_client(monkeypatch, tmp_path):
+    runtime = tmp_path.parent / 'ipc'
+    runtime.mkdir(exist_ok=True)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
     pixels = np.full((12, 16, 3), (20, 50, 110), np.uint8)
-    jpeg = cv2.imencode('.jpg', pixels)[1].tobytes()
+    device = tmp_path / 'video'
+    alias = tmp_path / 'by-id'
+    alias.symlink_to(device)
+    cfg = {
+        'name': 'ipc-test-camera',
+        'device': str(device),
+        'width': 16,
+        'height': 12,
+        'input_format': 'mjpeg',
+        'mode': 'direct',
+        'share_port': 18010,
+    }
+    processes = []
+    popen = subprocess.Popen
+    fake_capture = """
+import runpy
+import sys
+import time
+import cv2
+import numpy as np
+from usb_camera import ipc
 
-    def read():
+class Capture:
+    def read(self):
         time.sleep(0.01)
         return 1234, jpeg
 
-    with patch('usb_camera._core.Capture') as capture:
-        capture.return_value.read.side_effect = read
-        with UsbCamera(dict(serial='0012', width=16, height=12, input_format='mjpeg')) as cam:
-            with patch.object(cv2, 'imdecode', side_effect=AssertionError('unexpected decode')):
-                assert cam.grab_jpeg() == jpeg
-            assert np.allclose(cam.grab(fresh=False), pixels, atol=2)
-            assert cam.timestamp_usec == 1234
-        capture.assert_called_once_with('', '0012', 16, 12, 0, 'mjpeg')
-        capture.return_value.close.assert_called_once()
+    def close(self):
+        pass
+
+jpeg = cv2.imencode('.jpg', np.full((12, 16, 3), (20, 50, 110), np.uint8))[1].tobytes()
+ipc._open_capture = lambda cfg: Capture()
+runpy.run_module('usb_camera.ipc_service', run_name='__main__')
+"""
+
+    def spawn(args, **kwargs):
+        process = popen([args[0], '-c', fake_capture, *args[3:]], **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr('usb_camera.ipc.subprocess.Popen', spawn)
+
+    first = UsbCamera(cfg, width=8)
+    try:
+        assert 'mode' not in first.config and 'share_port' not in first.config
+        image = first.grab(timeout=3)
+        assert image.shape == (6, 8, 3)
+        assert np.allclose(image, cv2.resize(pixels, (8, 6)), atol=3)
+        assert first.timestamp_usec == 1234
+        assert cv2.imdecode(np.frombuffer(first.grab_jpeg(), np.uint8), cv2.IMREAD_COLOR).shape == (6, 8, 3)
+
+        second = UsbCamera({**cfg, 'device': str(alias)})
+        try:
+            assert second.grab(timeout=3).shape == (12, 16, 3)
+            assert len(processes) == 1
+            first.close()
+            assert second.grab(timeout=3).shape == (12, 16, 3)
+            assert processes[0].poll() is None
+        finally:
+            second.close()
+    finally:
+        first.close()
+
+    assert processes[0].wait(timeout=3) == 0
+    _, sock_path, data_path, _ = _paths(cfg)
+    assert not sock_path.exists() and not data_path.exists()

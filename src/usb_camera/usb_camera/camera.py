@@ -1,14 +1,13 @@
-"""进程内 V4L2 采集或本机共享 BGR 读帧。"""
+"""按需连接每台 USB 相机对应的共享内存采集服务。"""
 
-from http.client import HTTPException
 from pathlib import Path
 import threading
 import time
-from urllib.request import urlopen
 
 import numpy as np
 
-from .config import configure, select_cameras, shared_path
+from .config import configure, select_cameras
+from .ipc import SharedCameraClient
 
 
 def discover_devices() -> list[dict[str, str]]:
@@ -17,30 +16,8 @@ def discover_devices() -> list[dict[str, str]]:
     return _core.discover_devices()
 
 
-def _direct_frames(cfg: dict):
-    from ._core import Capture
-    cap = Capture(str(cfg.get('device') or ''), str(cfg.get('serial') or ''),
-                  cfg['width'], cfg['height'], float(cfg.get('fps') or 0), cfg.get('input_format') or '')
-    try:
-        while True:
-            yield cap.read()
-    finally:
-        cap.close()
-
-
-def _shared_frames(cfg: dict):
-    url = f"http://127.0.0.1:{int(cfg.get('share_port', 8010))}{shared_path(cfg)}"
-    size = cfg['width'] * cfg['height'] * 3
-    with urlopen(url, timeout=5.0) as response:
-        while True:
-            raw = response.read(size)
-            if len(raw) != size:
-                raise ConnectionError(f'USB 共享流已断开：{url}')
-            yield None, np.frombuffer(raw, np.uint8).reshape(cfg['height'], cfg['width'], 3)
-
-
 class UsbCamera:
-    """按设备配置选用直读或共享，后台持续排空采集队列，只缓存最新帧。"""
+    """读取共享采集服务的最新帧；首次连接时自动启动该服务。"""
 
     def __init__(
         self, camera: str | dict, *, config_file: str | Path | None = None,
@@ -54,7 +31,7 @@ class UsbCamera:
         self._stale_timeout = stale_timeout_s
         self._stop = threading.Event()
         self._cond = threading.Condition()
-        self._image: bytes | np.ndarray | None = None
+        self._image: np.ndarray | None = None
         self.timestamp_usec: int | None = None
         self._stamp = 0.0
         self._error: str | None = None
@@ -62,43 +39,38 @@ class UsbCamera:
         self._thread.start()
 
     def _run(self) -> None:
-        source = _shared_frames if self.config.get('mode') == 'shared' else _direct_frames
         while not self._stop.is_set():
-            frames = source(self.config)
-            next_frame = 0.0
             try:
-                for frame in frames:
-                    if self._stop.is_set():
-                        return
-                    if frame is None:
-                        continue
-                    now = time.monotonic()
-                    if now < next_frame:
-                        continue
-                    next_frame = max((next_frame or now) + self._period, now)
-                    with self._cond:
-                        self.timestamp_usec, self._image = frame
-                        self._stamp, self._error = now, None
-                        self._cond.notify_all()
-            except (OSError, HTTPException, RuntimeError, ValueError, ImportError) as exc:
+                with SharedCameraClient(self.config) as stream:
+                    if (stream.width, stream.height) != (self.config['width'], self.config['height']):
+                        raise RuntimeError(
+                            f'USB 共享服务尺寸不匹配：服务 {stream.width}x{stream.height}，'
+                            f'配置 {self.config["width"]}x{self.config["height"]}'
+                        )
+                    next_frame = 0.0
+                    while not self._stop.is_set():
+                        frame = stream.read(timeout=0.25, not_before=next_frame)
+                        if frame is None:
+                            continue
+                        now = time.monotonic()
+                        next_frame = max((next_frame or now) + self._period, now)
+                        with self._cond:
+                            self.timestamp_usec, self._image = frame
+                            self._stamp, self._error = now, None
+                            self._cond.notify_all()
+            except (OSError, RuntimeError, TimeoutError, ValueError, ImportError) as exc:
                 with self._cond:
                     self._error = str(exc)
                     self._image = None
                     self.timestamp_usec = None
                     self._cond.notify_all()
-            finally:
-                frames.close()
-            self._stop.wait(1.0)
+                self._stop.wait(1.0)
 
-    def _bgr(self, frame: bytes | np.ndarray) -> np.ndarray:
+    def _bgr(self, frame: np.ndarray) -> np.ndarray:
+        if frame.shape[:2] == (self.height, self.width):
+            return frame.copy()
         import cv2
-
-        image = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_COLOR) if isinstance(frame, bytes) else frame
-        if image is None or image.shape != (self.config['height'], self.config['width'], 3):
-            raise RuntimeError('USB 相机帧解码失败或尺寸与采集配置不符')
-        if image.shape[:2] != (self.height, self.width):
-            return cv2.resize(image, (self.width, self.height), interpolation=cv2.INTER_AREA)
-        return image.copy() if image is frame else image
+        return cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
 
     def latest(self) -> np.ndarray | None:
         with self._cond:
@@ -107,7 +79,7 @@ class UsbCamera:
             frame = self._image
         return self._bgr(frame)
 
-    def _wait(self, timeout: float, fresh: bool) -> bytes | np.ndarray:
+    def _wait(self, timeout: float, fresh: bool) -> np.ndarray:
         with self._cond:
             after = time.monotonic() - (0.0 if fresh else self._stale_timeout)
             ready = self._cond.wait_for(
@@ -127,11 +99,10 @@ class UsbCamera:
         return self._bgr(self._wait(timeout, fresh))
 
     def grab_jpeg(self, timeout: float = 5.0, *, fresh: bool = True) -> bytes:
-        frame = self._wait(timeout, fresh)
-        if isinstance(frame, bytes) and (self.width, self.height) == (self.config['width'], self.config['height']):
-            return frame
         import cv2
-        ok, jpeg = cv2.imencode('.jpg', self._bgr(frame), [cv2.IMWRITE_JPEG_QUALITY, 75])
+        ok, jpeg = cv2.imencode(
+            '.jpg', self.grab(timeout=timeout, fresh=fresh), [cv2.IMWRITE_JPEG_QUALITY, 75],
+        )
         if not ok:
             raise RuntimeError('JPEG 编码失败')
         return jpeg.tobytes()

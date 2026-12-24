@@ -1,29 +1,19 @@
-"""USB 相机设备配置及共享流地址。"""
+"""USB 相机设备配置。"""
 
 import os
 from pathlib import Path
-from urllib.parse import quote
 
 import yaml
-
-
-def shared_path(cfg: dict) -> str:
-    # 把尺寸放入路径，避免配置不一致时把裸 BGR 流切成错位的帧。
-    return f"/usb/{quote(cfg['name'], safe='')}/{cfg['width']}x{cfg['height']}.bgr"
 
 
 def configure(cfg: dict) -> dict:
     source = cfg.get('config_file', cfg.get('name', 'USB'))
     if not (cfg.get('device') or cfg.get('serial')) or not cfg.get('width') or not cfg.get('height'):
         raise ValueError(f'USB 相机需要 device 或 serial，以及 width 和 height：{source}')
-    mode = cfg.get('mode', 'direct')
-    if mode not in ('direct', 'shared'):
-        raise ValueError(f'USB 相机 mode 应为 direct 或 shared：{source}')
-    if mode == 'shared' and not cfg.get('name'):
-        raise ValueError('共享 USB 相机需要设备名 name')
     width, height = int(cfg['width']), int(cfg['height'])
     return {
-        **cfg, 'mode': mode, 'width': width, 'height': height,
+        **{key: value for key, value in cfg.items() if key not in ('mode', 'share_port')},
+        'width': width, 'height': height,
         'profiles': [{'name': 'usb', 'width': width, 'height': height}],
     }
 

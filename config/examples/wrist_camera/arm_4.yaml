@@ -4,7 +4,6 @@ name: usb_arm_4
 aliases: [cam4]
 label: 机械臂 4 USB 腕部相机
 device: /dev/v4l/by-id/usb-Generic_USB_Camera_SERIAL-video-index0
-mode: direct  # shared：由 ros2 run usb_camera serve --camera usb_arm_4 采集
 input_format: mjpeg
 width: 1280
 height: 720
