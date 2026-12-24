@@ -19,6 +19,8 @@ from piper_x_driver.protocol import MIT_POSITION_LIMIT, RateMeter
 from piper_x_driver.gravity import ArmGravityModel
 from piper_x_interfaces.msg import ArmStatus, CartesianMitCommand, GripperCommand, MitCommand
 from piper_x_interfaces.srv import Enable, SetMode
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParametersAtomically
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -197,6 +199,10 @@ class InsertDashboardNode(Node):
         self.gripper_pub = self.create_publisher(GripperCommand, f'{ns}/command/gripper', 10)
         self.enable_client = self.create_client(Enable, f'{ns}/enable_srv', callback_group=self._feedback_callbacks)
         self.mode_client = self.create_client(SetMode, f'{ns}/set_mode', callback_group=self._feedback_callbacks)
+        self.driver_param_client = self.create_client(
+            SetParametersAtomically, f'{ns}/piper_x_driver/set_parameters_atomically',
+            callback_group=self._feedback_callbacks,
+        )
         self.estimation_client = self.create_client(SetBool, f'{ns}/set_wrench_estimation', callback_group=self._feedback_callbacks)
         self.paxini_tare_client = self.create_client(Trigger, f'{ns}/tare', callback_group=self._sensor_callbacks)
         self.paxini_clear_tare_client = self.create_client(Trigger, f'{ns}/clear_tare', callback_group=self._sensor_callbacks)
@@ -723,6 +729,35 @@ class InsertDashboardNode(Node):
             return False, 'paxini_driver 服务超时'
         resp = future.result()
         return (bool(resp.success), str(resp.message)) if resp is not None else (False, '')
+
+    def _apply_driver_admittance(
+        self, params: dict[str, bool | float], timeout: float = 1.0,
+    ) -> tuple[bool, str]:
+        if not self.driver_param_client.service_is_ready() and not self.driver_param_client.wait_for_service(timeout_sec=0.05):
+            return False, '驱动参数服务未就绪'
+        req = SetParametersAtomically.Request()
+        for name, val in params.items():
+            p = Parameter()
+            p.name = name
+            pv = ParameterValue()
+            if isinstance(val, bool):
+                pv.type = ParameterType.PARAMETER_BOOL
+                pv.bool_value = val
+            else:
+                pv.type = ParameterType.PARAMETER_DOUBLE
+                pv.double_value = float(val)
+            p.value = pv
+            req.parameters.append(p)
+        future = self.driver_param_client.call_async(req)
+        deadline = time.monotonic() + timeout
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not future.done():
+            return False, '设置驱动导纳参数超时'
+        resp = future.result()
+        if resp is None or not resp.result.successful:
+            return False, str(getattr(getattr(resp, 'result', None), 'reason', '') or '驱动拒绝参数更新')
+        return True, ''
 
     def tare_wrench(self) -> dict[str, Any]:
         with self.lock:

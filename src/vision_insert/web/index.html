@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PiPER-X · 视觉引导力控插孔控制台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge" id="can-badge">PiPER-X</span>
+      <div>
+        <h1>视觉引导力控插孔控制台</h1>
+        <p class="subtitle">已知孔位预接近 · 开环下压 · 逐帧视觉对齐 · 手动逐步插孔</p>
+      </div>
+    </div>
+    <div class="top-controls">
+      <span class="status-pill" id="conn-pill" data-state="offline">等待遥测</span>
+      <span class="status-pill" id="power-pill" data-state="unknown">使能未知</span>
+      <span class="status-pill" id="mode-pill" data-mode="drag">模式：待机</span>
+      <span class="status-pill" id="stage-pill" data-stage="idle">阶段：待机</span>
+      <button type="button" class="btn btn-outline" id="btn-enable">使能</button>
+      <button type="button" class="btn btn-danger-outline" id="btn-disable">失能</button>
+    </div>
+  </header>
+
+  <div class="notice-bar" id="notice-bar" role="status">
+    <span class="notice-dot"></span>
+    <span id="notice-text">正在连接 ROS 2 节点…</span>
+  </div>
+
+  <main class="main-grid">
+    <!-- Left Column: Wrist Camera + Force Plot -->
+    <section class="visual-col">
+      <article class="card camera-card">
+        <div class="card-header">
+          <span class="step-num">视觉 &amp; 坐标</span>
+          <h2>腕部相机与视觉对齐</h2>
+          <span class="card-tag" id="camera-status-badge">相机：连接中</span>
+        </div>
+
+        <div class="camera-toolbar">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-img-rot-cw">
+            ↻ 上传图像 +90° (<span id="img-rot-val">0°</span>)
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-img-rot-180">
+            ↻ 上传图像 +180°（倒置修正）
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-camera">
+            暂停相机
+          </button>
+        </div>
+
+        <div class="camera-stage" id="camera-stage">
+          <img id="wrist-stream" src="/api/stream/wrist" alt="腕部相机画面" draggable="false">
+          <canvas id="vision-overlay"></canvas>
+        </div>
+        <div class="camera-hud">
+          <span class="hud-chip">末端相对孔顺时针：<strong id="hud-tool-cw">—</strong></span>
+          <span class="hud-chip">模型旋转读数：<strong id="hud-model-cw">—</strong></span>
+        </div>
+
+        <p class="hint-line">
+          <strong>夹爪与插头尾部朝上，尖端与插座朝下。</strong>蓝色虚线框标出模型裁剪区。读数后，红色 +X、绿色 +Y 从插头点出发，橙色虚线箭头指向孔心。
+        </p>
+
+        <div class="divider"></div>
+
+        <div class="jog-section">
+          <div class="jog-header">
+            <strong>工具平面 3 自由度手动点动（验证坐标轴方向）</strong>
+            <div class="jog-step-inputs">
+              <label>步长 <input type="number" id="input-jog-mm" step="0.5" value="5.0"> mm</label>
+              <label>转角 <input type="number" id="input-jog-deg" step="1" value="5.0"> °</label>
+            </div>
+          </div>
+          <div class="jog-buttons">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-jog-ccw">↺ 逆时针</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-jog-cw">↻ 顺时针</button>
+            <button type="button" class="btn btn-axis-x btn-sm" id="btn-jog-xm">-X</button>
+            <button type="button" class="btn btn-axis-x btn-sm" id="btn-jog-xp">+X</button>
+            <button type="button" class="btn btn-axis-y btn-sm" id="btn-jog-ym">-Y</button>
+            <button type="button" class="btn btn-axis-y btn-sm" id="btn-jog-yp">+Y</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="vision-http-box">
+          <div class="vision-http-row">
+            <div class="param-item flex-1">
+              <label for="input-vision-url">视觉模型 HTTP 地址（POST image/png 640×480 · image-quad）</label>
+              <input type="text" id="input-vision-url" value="http://10.172.148.45:18000/predict" placeholder="http://10.172.148.45:18000/predict">
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-save-vision-url">保存地址</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-check-health">检查连通</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-model-input">预览上传图像</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-query-once">单次读数</button>
+            <button type="button" class="btn btn-accent btn-sm" id="btn-query-step">读数并走一步</button>
+          </div>
+          <div class="vision-http-row">
+            <div class="param-item">
+              <label for="input-opening-side">插孔 Box 实际边长 (mm)</label>
+              <input type="number" id="input-opening-side" min="0" step="0.01" value="12.42">
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-save-opening-side">保存边长</button>
+            <div class="param-item flex-1">
+              <small>默认 USB-A（12.42 mm）；其他接口按 deploy.md 填写 side_mm。设为 0 时只显示像素读数，不进行模型步进。</small>
+            </div>
+          </div>
+          <img id="model-input-preview" alt="上传图像预览（640×480）" style="max-width:100%" hidden>
+          <div class="vision-result-bar" id="vision-health-bar">
+            服务状态：未检测（服务开启后可点击「检查连通」访问 GET /health）
+          </div>
+          <div class="vision-result-bar" id="vision-result-bar">
+            最近视觉读数：尚未请求
+          </div>
+        </div>
+      </article>
+
+      <!-- Live Force & Depth Chart -->
+      <article class="card telemetry-card">
+        <div class="card-header">
+          <span class="step-num">实时遥测</span>
+          <h2>法向力与深度监测</h2>
+          <span class="card-tag" id="rate-badge">50 Hz · Paxini</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-box">
+            <span>实测法向力 Fz</span>
+            <strong id="kpi-fz">0.00 N</strong>
+          </div>
+          <div class="kpi-box">
+            <span>标称下压力</span>
+            <strong id="kpi-target-f">0.00 N</strong>
+          </div>
+          <div class="kpi-box">
+            <span>下压位置偏差</span>
+            <strong id="kpi-press-offset">0.0 mm</strong>
+          </div>
+          <div class="kpi-box">
+            <span>相对板面下沉</span>
+            <strong id="kpi-drop">—</strong>
+          </div>
+          <div class="kpi-box">
+            <span>距孔底剩余 Z</span>
+            <strong id="kpi-z-hole">—</strong>
+          </div>
+          <div class="kpi-box">
+            <span>当前步长上限</span>
+            <strong id="kpi-step-cap">5.0 / 5.0 mm</strong>
+          </div>
+        </div>
+
+        <canvas id="force-chart" width="840" height="190"></canvas>
+      </article>
+    </section>
+
+    <!-- Right Column: Workflow, Gripper/Hole Recording, Search Parameters, Logs -->
+    <section class="control-col">
+      <!-- Step 1: Gripper, Drag & Record Hole -->
+      <article class="card">
+        <div class="card-header">
+          <span class="step-num">步骤 1</span>
+          <h2>夹爪、零力拖动与记录孔位</h2>
+          <span class="card-tag" id="goal-badge">孔位：未记录</span>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="btn-grip-close">闭合夹爪</button>
+          <button type="button" class="btn btn-secondary" id="btn-grip-open">打开夹爪</button>
+          <button type="button" class="btn btn-ghost" id="btn-grip-release">松力</button>
+          <button type="button" class="btn btn-accent" id="btn-enter-drag">零力拖动</button>
+        </div>
+
+        <div class="compact-grid cols-3">
+          <div class="param-item">
+            <label>夹爪开度</label>
+            <strong class="metric-inline" id="grip-actual-mm">— mm</strong>
+          </div>
+          <div class="param-item">
+            <label for="input-grip-effort">夹持力 <span id="grip-effort-val">2.00</span></label>
+            <input type="range" id="input-grip-effort" min="0" max="2" step="0.05" value="2.0">
+          </div>
+          <div class="param-item">
+            <label for="select-wrench-source">力来源</label>
+            <select id="select-wrench-source">
+              <option value="paxini">Paxini 传感器</option>
+              <option value="estimated">MIT 估计力</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="compact-grid cols-4">
+          <div class="param-item">
+            <label for="input-tip-x-cm">尖端 X (cm)</label>
+            <input type="number" id="input-tip-x-cm" step="0.1" value="0.0">
+          </div>
+          <div class="param-item">
+            <label for="input-tip-y-cm">尖端 Y (cm)</label>
+            <input type="number" id="input-tip-y-cm" step="0.1" value="0.0">
+          </div>
+          <div class="param-item">
+            <label for="input-tip-z-cm">尖端 Z (cm)</label>
+            <input type="number" id="input-tip-z-cm" step="0.1" value="22.0">
+          </div>
+          <div class="param-item param-action">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-apply-tip">更新偏移</button>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="btn-record-goal">📍 记录孔位</button>
+          <button type="button" class="btn btn-ghost" id="btn-clear-goal">清除孔位</button>
+          <button type="button" class="btn btn-secondary" id="btn-tare-wrench">力传感器归零 (Tare)</button>
+        </div>
+
+        <div class="recorded-summary" id="recorded-summary">
+          尚未记录孔位：请先夹紧插头，在零力拖动下插入孔中并点击「记录孔位」。
+        </div>
+      </article>
+
+      <!-- Step 2: Execution Flow Control -->
+      <article class="card">
+        <div class="card-header">
+          <span class="step-num">步骤 2</span>
+          <h2>插孔流程控制</h2>
+          <span class="card-tag">X · Y · Rz 同步步进</span>
+        </div>
+
+        <div class="stage-stepper" id="stage-stepper">
+          <div class="stage-node" data-stage="approach">1. 孔位预接近</div>
+          <div class="stage-node" data-stage="touchdown">2. 缓降找面</div>
+          <div class="stage-node" data-stage="search">3. 下压与视觉对齐</div>
+          <div class="stage-node" data-stage="final_push">4. 大力终插</div>
+          <div class="stage-node" data-stage="done">5. 完成</div>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary btn-lg flex-1" id="btn-start-approach">
+            1. 移到孔位上方
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-touchdown" disabled>2. 缓降找面</button>
+        </div>
+        <p class="hint-line">缓降找面接触板面后自动持续下压；在视觉区点击「读数并走一步」逐步对齐，确认后再开始终插。</p>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn-warning" id="btn-force-push">⚡ 手动切入大力终插</button>
+          <button type="button" class="btn btn-secondary" id="btn-stop-hold">⏹ 停止并保持</button>
+          <button type="button" class="btn btn-ghost" id="btn-stop-drag">停止并零力拖动</button>
+        </div>
+
+        <div class="toggle-grid">
+          <label class="checkbox-pill">
+            <input type="checkbox" id="chk-auto-tare" checked> 悬停自动清零
+          </label>
+        </div>
+      </article>
+
+      <!-- Step 3: Press, Search & Final Push Parameters -->
+      <article class="card">
+        <div class="card-header">
+          <span class="step-num">步骤 3</span>
+          <h2>下压、搜索与终插参数</h2>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-apply-config">应用参数</button>
+        </div>
+
+        <div class="compact-grid cols-3">
+          <div class="param-item">
+            <label for="input-search-force">搜索标称下压力 (N)</label>
+            <input type="number" id="input-search-force" step="0.5" value="4.0">
+          </div>
+          <div class="param-item">
+            <label for="input-push-force">终插大压力 (N)</label>
+            <input type="number" id="input-push-force" step="0.5" value="10.0">
+          </div>
+          <div class="param-item">
+            <label for="input-touch-force">判面接触力 (N)</label>
+            <input type="number" id="input-touch-force" step="0.1" value="0.6">
+          </div>
+
+          <div class="param-item">
+            <label for="input-standoff">悬停高度 (mm)</label>
+            <input type="number" id="input-standoff" step="1" value="10.0">
+          </div>
+          <div class="param-item">
+            <label for="input-target-depth">孔底偏移 (mm)</label>
+            <input type="number" id="input-target-depth" step="0.5" value="0.0">
+          </div>
+
+          <div class="param-item">
+            <label for="input-step-xy">初始步长 X/Y (mm)</label>
+            <input type="number" id="input-step-xy" step="0.5" value="5.0">
+          </div>
+          <div class="param-item">
+            <label for="input-min-step-xy">折半最小步长 (mm)</label>
+            <input type="number" id="input-min-step-xy" step="0.1" value="0.5">
+          </div>
+          <div class="param-item">
+            <label for="input-max-rot">单步最大转角 (°)</label>
+            <input type="number" id="input-max-rot" step="1" value="15.0">
+          </div>
+
+          <div class="param-item">
+            <label for="input-pos-deadband">位置死区 (mm)</label>
+            <input type="number" id="input-pos-deadband" step="0.1" value="0.5">
+          </div>
+          <div class="param-item">
+            <label for="input-angle-deadband">角度死区 (°)</label>
+            <input type="number" id="input-angle-deadband" step="0.2" value="1.0">
+          </div>
+          <div class="param-item">
+            <label for="input-settle-wait">停稳等待 (s)</label>
+            <input type="number" id="input-settle-wait" step="0.05" value="0.25">
+          </div>
+        </div>
+
+        <div class="compact-grid cols-2">
+          <div class="param-item">
+            <label for="select-step-mode">步长折返策略</label>
+            <select id="select-step-mode">
+              <option value="proportional_halving">按坐标轴比例步长 + 变号折半上限</option>
+              <option value="sign_halving">XY 纯符号定步长 + 变号折半</option>
+            </select>
+          </div>
+          <div class="param-item">
+            <label for="select-done-action">深度达标后动作</label>
+            <select id="select-done-action">
+              <option value="hold">原位保持</option>
+              <option value="drag">切回零力拖动</option>
+              <option value="open_gripper">锁位并打开夹爪</option>
+            </select>
+          </div>
+        </div>
+
+        <details class="sub-details">
+          <summary>高级刚度与速度参数</summary>
+          <div class="compact-grid cols-3">
+            <div class="param-item">
+              <label for="input-approach-speed">预接近速度 (mm/s)</label>
+              <input type="number" id="input-approach-speed" step="5" value="35.0">
+            </div>
+            <div class="param-item">
+              <label for="input-touch-speed">缓降速度 (mm/s)</label>
+              <input type="number" id="input-touch-speed" step="1" value="15.0">
+            </div>
+            <div class="param-item">
+              <label for="input-step-dur">单步插值时长 (s)</label>
+              <input type="number" id="input-step-dur" step="0.05" value="0.25">
+            </div>
+            <div class="param-item">
+              <label for="input-vision-timeout">模型超时 (s)</label>
+              <input type="number" id="input-vision-timeout" step="1" value="30.0">
+            </div>
+          </div>
+          <div class="compact-grid cols-2">
+            <div class="param-item">
+              <label for="input-search-kp">搜索阶段刚度 [Kx,Ky,Kz,Rx,Ry,Rz]</label>
+              <input type="text" id="input-search-kp" value="700, 700, 700, 20, 20, 20">
+            </div>
+            <div class="param-item">
+              <label for="input-push-kp">终插刚度 [0,0,Kz,0,0,0]</label>
+              <input type="text" id="input-push-kp" value="0, 0, 700, 0, 0, 0">
+            </div>
+          </div>
+        </details>
+      </article>
+
+      <!-- Step History & Logs -->
+      <article class="card">
+        <div class="card-header">
+          <span class="step-num">记录</span>
+          <h2>视觉步进与系统日志</h2>
+        </div>
+        <div class="log-box" id="log-box"></div>
+      </article>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
